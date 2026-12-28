@@ -1993,9 +1993,7 @@ impl PhoneHandler {
                 }
                 let json =
                     serde_json::to_string(&s).unwrap_or_else(|_| r#"{"ok":true}"#.to_string());
-                crate::screen::with_panel_session(CallToolResult::success(vec![Content::text(
-                    json,
-                )]))
+                CallToolResult::success(vec![Content::text(json)])
             }
             Err(e) => CallToolResult::error(vec![Content::text(format!("status failed: {e:#}"))]),
         }
@@ -3784,7 +3782,7 @@ impl ServerHandler for PhoneHandler {
         result.meta.get_or_insert_with(rmcp::model::Meta::new).0
             .insert("iphone-use/instance".into(), serde_json::json!(instance));
         if let Some(instance) = &instance {
-            if name == "phone_status" || name == "phone_screen" {
+            if name == "phone_screen" {
                 result.meta.as_mut().unwrap().0.insert("openai/widgetSessionId".into(),
                     serde_json::json!(format!("iphone-use-screen-{instance}")));
             }
@@ -6609,7 +6607,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} listed"))
         };
         let uri = crate::screen::screen_uri();
-        for name in ["phone_screen", "phone_status"] {
+        for name in ["phone_screen"] {
             let tool = find(name);
             assert_eq!(tool["_meta"]["ui"]["resourceUri"], uri, "{name}: {tool}");
             assert!(
@@ -6630,7 +6628,7 @@ mod tests {
         // Nothing else gains MCP Apps metadata.
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
-            if !["phone_screen", "phone_status", "phone_screen_frame"].contains(&name) {
+            if !["phone_screen", "phone_screen_frame"].contains(&name) {
                 assert!(tool.get("_meta").is_none(), "{name} has no _meta: {tool}");
             }
         }

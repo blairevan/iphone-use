@@ -2878,7 +2878,11 @@ async fn run_runner_readiness_wait(
     };
     match outcome {
         RunnerReadinessOutcome::Ready => {
-            state.touch_activity();
+            // A task can end while this reconnect is in flight. Its late
+            // readiness must not turn the finished task into new activity.
+            if !state.touch_reconnect_activity() {
+                TASK_END_WAKE.notify_one();
+            }
             tracing::info!(
                 elapsed_secs = started.elapsed().as_secs(),
                 "managed runner reconnect complete: the phone is drivable"
@@ -3103,7 +3107,6 @@ async fn agent_status(
         state.managed_runner
             && !runner_actionable
             && !releasing
-            && !reconnecting
             && (!runner || runner_locked != "true"),
         setup_status.as_ref(),
         || setup_in_flight(&crate::instance::current().state_dir),
@@ -3718,6 +3721,11 @@ fn setup_working_advice(phase: &str, message: &str) -> Option<(&'static str, &'s
             "setting_up_upgrade",
             "setup is building the device runner once after an iphone-use upgrade (about 1-2 min, longer on a busy Mac) — wait for drivable=true; do not call reconnect again",
         )
+    } else if message == "locating the paired iPhone over encrypted Wi-Fi" {
+        (
+            "setting_up_wifi_discovery",
+            "setup is locating the paired iPhone over Wi-Fi — keep the phone unlocked and awake; wait for drivable=true and do not call reconnect again",
+        )
     } else if message.starts_with("launching the device runner")
         || message.starts_with("reusing the verified runner product")
     {
@@ -3778,6 +3786,10 @@ fn human_next_step(
         "setting_up_build" => (
             "正在编译设备 runner（约 1–2 分钟），完成后自动连上，请稍候",
             "Building the device runner (about 1–2 min); it connects on its own when done",
+        ),
+        "setting_up_wifi_discovery" => (
+            "正在通过 Wi-Fi 查找已配对的手机，请保持手机解锁亮屏；连接会自动继续",
+            "Locating the paired phone over Wi-Fi — keep it unlocked and awake; connecting continues automatically",
         ),
         "setting_up_launch" => (
             "正在手机上启动设备 runner，请保持手机解锁亮屏",
@@ -5020,6 +5032,22 @@ fn task_ended(
 }
 
 impl AppState {
+    /// Preserve a task-end notification that races reconnect readiness.
+    fn touch_reconnect_activity(&self) -> bool {
+        let ended_at = recover(TASK_ENDED_AT.lock());
+        let mut last_activity = recover(self.last_activity.lock());
+        let owner_seen = recover(self.owner.lock())
+            .as_ref()
+            .map(|owner| owner.last_seen);
+        update_reconnect_activity(
+            *ended_at,
+            &mut last_activity,
+            owner_seen,
+            std::time::Duration::from_secs(self.owner_lease_secs),
+            task_end_release_enabled(),
+        )
+    }
+
     fn task_ended(&self) -> bool {
         // A recording outlives the requests that started it: releasing the
         // runner under it would cut the video short without saying so.
@@ -5031,6 +5059,21 @@ impl AppState {
         let owner_seen = recover(self.owner.lock()).as_ref().map(|owner| owner.last_seen);
         task_ended(ended_at, last_activity, owner_seen, std::time::Duration::from_secs(self.owner_lease_secs))
     }
+}
+
+/// Mark readiness as activity unless the owning task has already ended.
+fn update_reconnect_activity(
+    ended_at: Option<Instant>,
+    last_activity: &mut Instant,
+    owner_seen: Option<Instant>,
+    lease: std::time::Duration,
+    release_enabled: bool,
+) -> bool {
+    if release_enabled && task_ended(ended_at, *last_activity, owner_seen, lease) {
+        return false;
+    }
+    *last_activity = Instant::now();
+    true
 }
 
 /// Idle window before the watchdog releases the phone when
@@ -5154,13 +5197,12 @@ pub fn spawn_idle_release_watchdog(state: Arc<AppState>) {
                 _ = tokio::time::sleep(POLL) => {}
                 _ = TASK_END_WAKE.notified() => {}
             }
-            if state.released.load(Ordering::Relaxed) {
-                clear_task_end();
+            let task_end = state.task_ended();
+            if state.released.load(Ordering::Relaxed) && !task_end {
                 continue; // already let go — reconnect is on-demand (agent_input)
             }
             // A finished task releases at once and past the keep-runner
             // exception; anything else waits out the idle window.
-            let task_end = state.task_ended();
             window = if task_end { std::time::Duration::ZERO } else { effective_idle_window(base_window) };
             if state.runner_lifecycle.is_transitioning() {
                 continue;
@@ -23279,6 +23321,23 @@ fn attach_ocr<E: Into<OcrFailure>>(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn reconnect_readiness_does_not_revive_a_finished_task() {
+        let lease = std::time::Duration::from_secs(300);
+        let before = Instant::now() - std::time::Duration::from_secs(1);
+        let mut activity = before;
+        assert!(!update_reconnect_activity(
+            Some(Instant::now()),
+            &mut activity,
+            None,
+            lease,
+            true,
+        ));
+        assert_eq!(activity, before);
+        assert!(update_reconnect_activity(None, &mut activity, None, lease, true));
+        assert!(activity > before);
+    }
+
+    #[test]
     fn a_named_release_ends_the_task_even_after_its_lease_lapsed() {
         use tower::ServiceExt;
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
@@ -26549,6 +26608,11 @@ mod tests {
             ("building", upgrade, "setting_up_upgrade"),
             ("building", "building the device runner", "setting_up_build"),
             ("building", "building + launching the device runner", "setting_up_build"),
+            (
+                "launching",
+                "locating the paired iPhone over encrypted Wi-Fi",
+                "setting_up_wifi_discovery",
+            ),
             ("building", "launching the device runner (58s elapsed)", "setting_up_launch"),
             (
                 "building",

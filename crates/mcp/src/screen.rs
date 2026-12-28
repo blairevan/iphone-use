@@ -3,8 +3,8 @@
 //!
 //! - one resource, `ui://iphone-use/screen-<version>.html`, served as
 //!   `text/html;profile=mcp-app` (a self-contained page, no network);
-//! - `phone_screen` and `phone_status` carry `_meta.ui.resourceUri`, so a host
-//!   that renders apps opens the panel on them;
+//! - `phone_screen` carries `_meta.ui.resourceUri`, so a host that renders
+//!   apps opens the panel only when explicitly requested;
 //! - the page polls `phone_screen_frame`, which `_meta.ui.visibility: ["app"]`
 //!   keeps out of the model's tool list in such hosts.
 //!
@@ -25,8 +25,6 @@ pub const MIME: &str = "text/html;profile=mcp-app";
 pub const SCREEN_TOOL: &str = "phone_screen";
 /// The app-only tool the panel polls for frames.
 pub const FRAME_TOOL: &str = "phone_screen_frame";
-/// Tools whose results the panel renders (`_meta.ui.resourceUri`).
-const PANEL_TOOLS: [&str; 2] = [SCREEN_TOOL, "phone_status"];
 /// Codex keys panel reuse on this result id: one panel per chat, however often
 /// the model opens it.
 const WIDGET_SESSION_ID: &str = "iphone-use-screen";
@@ -71,8 +69,6 @@ pub fn decorate_tools(tools: Vec<Tool>) -> Vec<Tool> {
                     "ui": { "resourceUri": screen_uri() },
                     "openai/ui": { "entrypoints": [{ "type": "thread" }] },
                 }))
-            } else if PANEL_TOOLS.contains(&tool.name.as_ref()) {
-                Some(json!({ "ui": { "resourceUri": screen_uri() } }))
             } else if tool.name == FRAME_TOOL {
                 Some(json!({ "ui": { "visibility": ["app"] } }))
             } else {
