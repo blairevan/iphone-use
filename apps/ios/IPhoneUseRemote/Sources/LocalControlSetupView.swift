@@ -23,7 +23,7 @@ struct LocalControlSetupView: View {
 
     private var capabilityDescription: String {
         if !completePackage {
-            return "此版本可以连接已配对的设备。要在这台 iPhone 上独立运行控制，请更新为包含本机控制的完整版本。"
+            return String(localized: "此版本用于连接已有的控制服务。仅安装 App Store 版，其他手机只能通过「屏幕共享」查看这台 iPhone 并发指引，不能操作其他 App。要被其他手机操作，需要先通过电脑完成设置。")
         }
         if !DeviceStore.supportsStandaloneControl {
             return "当前系统可以使用内置浏览器和连接其他设备。本机独立控制需要 iOS 17.4 或更新版本。"

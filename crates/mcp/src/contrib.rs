@@ -419,6 +419,7 @@ const DAEMON_ERROR_CODES: &[&str] = &[
     "expectation_timeout",
     "single_read_timeout",
     "force_press_unsupported",
+    "human_active",
     "intent_args_too_large",
     "intent_bridge_unavailable",
     "intent_dispatch_failed",
@@ -461,6 +462,7 @@ const DAEMON_ERROR_CODES: &[&str] = &[
     "runner_source_failed",
     "runner_source_timeout",
     "runner_unavailable_or_unsupported",
+    "runner_unreachable",
 ];
 
 /// Stand-in for an `error` code that is not (yet) in [`DAEMON_ERROR_CODES`].

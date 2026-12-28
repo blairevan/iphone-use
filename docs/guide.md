@@ -214,7 +214,7 @@ The daemon checks GitHub daily and reports `version` / `latest` / `update_availa
 `/agent/status`; the web client shows a banner. One-shot commands (`iphone-use stop`) print
 `iphone-use X is available (you have Y). Upgrade: iphone-use upgrade` on stderr at most
 once a day (cached in `${XDG_CACHE_HOME:-~/.cache}/iphone-use/update-check.json`, 2 s
-timeout). `CI`, `IPHONE_USE_NO_UPDATE_CHECK` or `USE_NO_UPDATE_CHECK`
+timeout). `CI`, `IPHONE_USE_NO_UPDATE_CHECK` or `USE_NO_UPDATE_CHECK` / `USE_NO_AUTOUPDATE`
 turn off both the daily check and the notice. Details of
 what the installer verifies are under [Operations → Upgrades](#upgrades).
 
@@ -339,6 +339,97 @@ depends on the team:
 `xcodegen`, `scripts/build-browser-session.sh device` and the launcher library built by
 `experiments/phone-self-host/launcher/build.sh`; see `apps/ios/README.md`).
 
+## Control from anywhere (Tailscale / Cloudflare Tunnel)
+
+The daemon listens on this Mac. To control the phone from another network (cellular,
+office, a hotel), let the daemon run a tunnel for you. Both keep working across
+reinstalls and upgrades, and both still ask for the daemon's password.
+
+**Tailscale** (recommended: private, end-to-end encrypted, full video):
+
+```bash
+iphone-use remote tailscale on        # first time: open the sign-in link it prints
+```
+
+iphone-use joins your tailnet as its own device, `iphone-use` (`iphone-use-<instance>`
+for a second phone), the way Rex does: a bundled helper (`iphone-use-tailnet`, built on
+Tailscale's `tsnet`) runs next to the daemon, so the Tailscale app on this Mac is not
+needed. From any device signed in to your Tailscale, open
+`https://iphone-use.<tailnet>.ts.net` in a browser or the Phone Use Remote app, or
+`http://<tailnet IP>:44321`. Only devices of the Tailscale account that owns the node
+get through; `--allow-tailnet-members` lets the rest of the tailnet in (they still need
+the password). Other options: `--hostname NAME`, `--auth-key-file FILE` (enrol with a
+one-time key instead of the link; never on the command line), `--control-url URL`
+(Headscale). `off` stops serving and keeps the login, `login` prints a fresh link,
+`logout` signs the node out, `rename NAME` renames it.
+
+The HTTPS address needs **HTTPS certificates** turned on for the tailnet (Tailscale admin
+console › DNS); without it only the plain address works, and the browser falls back to
+MJPEG there because WebCodecs needs a secure page.
+
+**Cloudflare Tunnel** (no Tailscale on the other device; needs `brew install cloudflared`):
+
+```bash
+iphone-use remote cloudflare on                     # quick tunnel, no account
+iphone-use remote cloudflare on --token-file token.txt --url https://phone.example.com
+```
+
+Without a token it opens a quick tunnel: a random `https://….trycloudflare.com`
+address that changes whenever the daemon restarts. Cloudflare holds streamed responses
+on quick tunnels until they end, so the live view there is a series of stills (about 2
+per second) and taps, typing and agents work as usual. For live video use a named tunnel:
+create one in Cloudflare Zero Trust › Networks › Tunnels, route a public hostname to
+`http://localhost:44321`, save its token in a file and pass both. Put Cloudflare Access in
+front of a named tunnel's hostname only for browser use: the app and agents cannot pass
+an Access login.
+
+Then:
+
+- `iphone-use remote status` shows what is on and the addresses (`--json` for scripts);
+  `/agent/status` carries the same as `remote`.
+- `iphone-use remote pair` prints a one-time QR code and link for that address: scan
+  it with the phone or computer you will control from. The **Scan** button on the web
+  page lists the remote address first as well.
+- Agents and MCP clients on another computer: `IPHONE_USE_URL=<address>
+  IPHONE_USE_TOKEN=<daemon password or agent token>`.
+- Remote access is refused while the daemon has no password. The helpers' logs are in
+  `~/.iphone-use/remote/` (`tailnet.log`, `cloudflared.log`); the Tailscale helper
+  does not upload logs to Tailscale.
+
+## Sign in to an account (the app finds this Mac without a QR code)
+
+Optional. Sign this Mac in to the same iphone-use account as the Phone Use Remote app, and
+the app lists it under your devices and connects without scanning anything. The QR code
+pairing keeps working with or without an account.
+
+```bash
+iphone-use login --account            # shows a link and a code; confirm them in the browser
+iphone-use account                    # who this Mac is signed in as, and its device id
+iphone-use logout                     # remove it from your devices and sign out
+```
+
+Plain `iphone-use login` still makes the one-time browser link described above; `--account`
+(or `--relay <url>`) is what signs in to an account. `--instance NAME` signs in one named
+instance. The sign-in is saved in `~/.iphone-use/account.json` (readable only by you) and
+the running daemon picks it up within a few seconds. From then on the daemon:
+
+- keeps this Mac in your device list with its name and addresses (LAN, the relay, and
+  `IPHONE_USE_PUBLIC_URL` when set), updated every 10 minutes and when they change;
+- turns the cloud relay on with the account's relay, unless `IPHONE_USE_RELAY_URL` names
+  another one or is `off`. Like every remote access, the relay needs the daemon password;
+- lets the app connect with its account sign-in instead of a pairing code, but only an app
+  signed in as the same person.
+
+If the account server ends the sign-in (you signed out everywhere, or it expired),
+`iphone-use account` says so and the app can no longer connect to this Mac through the
+account; run `iphone-use login --account` again.
+
+**Your own server.** The relay tells the daemon which sign-in server to use, so a
+self-hosted setup only needs your relay's address:
+`iphone-use login --account --relay https://relay.example.com` (or set
+`IPHONE_USE_RELAY_URL`). What the relay and the sign-in server need is in
+[docs/design/accounts.md](design/accounts.md).
+
 ## Agent API
 
 Full reference: **[`docs/agent-api.html`](agent-api.html)**. The bundled skill
@@ -375,7 +466,8 @@ Full reference: **[`docs/agent-api.html`](agent-api.html)**. The bundled skill
 
 ### Semantics an agent must respect
 
-- **Gate on `drivable:true`** (and `runner_actionable:true`). `device_state` is one of
+- **Gate on `drivable:true`** (and `runner_actionable:true`). With `screen_reads_ok:false` the
+  phone takes input but its element tree cannot be read: use OCR and coordinate taps. `device_state` is one of
   `ready`, `locked`, `blocked`, `offline`, `releasing`, `released`, `reconnecting`;
   `mode` is `agent` or `offline`.
 - **At-most-once delivery.** Expiry before dispatch → `408 not_sent`, `retry_safe:true`.
@@ -410,6 +502,9 @@ Full reference: **[`docs/agent-api.html`](agent-api.html)**. The bundled skill
 - **`set_value` is read back.** A field that kept its old contents (web views often
   ignore direct writes) answers `409 value_not_applied`, `outcome:"no_effect"`; tap the
   field and send `text` instead. Formatting the field adds itself still counts as applied.
+  A password field cannot be read, only seen to be empty: when it stays empty
+  `set_value` taps it and types the value in itself, and answers `409 value_not_applied`
+  only when it is still empty after that.
 - **Screens hidden from capture** (PayPay, banks, wallets) come back from
   `/agent/screenshot` as a wireframe with `X-Capture-Redacted: 1`. Drive them by
   elements; never run vision on a blank capture.
@@ -508,12 +603,13 @@ its daemon requests automatically.
 
 | Group | Tools |
 |---|---|
-| See | `phone_status`, `phone_capabilities` (what this build supports vs what is possible right now; wakes nothing), `phone_screenshot`, `phone_elements` (carries a `registry` block naming installed flows for the app on screen) |
+| See | `phone_status`, `phone_capabilities` (what this build supports vs what is possible right now; wakes nothing), `phone_screenshot`, `phone_elements` (carries a `registry` block naming installed flows for the app on screen), `phone_read_value` (one element's full AX value without tapping or taking a lease, for `value_truncated` rows), `phone_subtree` (one element's bounded subtree, read only), `phone_scroll_find` (find one exact label, swiping at most `max_swipes` times), `phone_collect_list` (read a scrolling list across pages in one call), `phone_screen` (the live screen panel beside the chat, in hosts that render MCP Apps; `phone_screen_frame` is its hidden frame transport), `phone_instances` (installed local phone instances and their read-only status; pass `instance` on any call to choose one), `phone_apps` (an app's bundle id by name instead of guessing), `phone_home_layout` (every Home Screen page, Dock, folder and widget stack without opening anything; `backup`/`preview`/`apply`/`restore` write it) |
 | Act | `phone_tap`, `phone_tap_element` (snapshot-bound), `phone_tap_label` (unique exact label), `phone_scroll`, `phone_type` (CJK-clean), `phone_key`, `phone_shortcut` (`home`/`spotlight`) — each takes an optional `observe` |
 | Batch | `phone_run_steps` — up to 24 steps incl. `tap_locator`, `launch_app`, `picker`, `alert`, `perform` (toggle a switch, adjust a slider), long-press/swipe/drag, `wait_for`; `phone_jev_run` — hand a whole goal to the fast on-phone agent |
 | Lifecycle | `phone_reconnect` (restart the device runner on the configured phone, never a UDID switch), `phone_hold`, `phone_release_owner`, `phone_login` (sign an app in from the user's vault, inside the daemon) |
 | Flows | `phone_flow_list`, `phone_flow_info`, `phone_flow_run`, `phone_flow_draft`, `phone_flow_update`, `phone_flow_publish`, `phone_flow_report` |
-| Metrics | `phone_run_start`, `phone_run_end` (count one task's calls exactly) |
+| Metrics | `phone_run_start`, `phone_run_end` (count one task's calls exactly), `phone_run_trace` (the redacted action timeline of a run started with `trace=true`), `phone_metrics` (task performance aggregates for this client's owner) |
+| Device | `phone_logs` (capture and read the phone's live system log), `phone_crashes` (list crash reports, or read one by `name`), `phone_record` (screen recording to an MP4 on the Mac: start, do the task, stop), `phone_install_app` (install an `.ipa`/`.app` from the Mac or an https `.ipa` link), `phone_set_location` (simulated GPS for location-aware apps), `phone_app_notes` (read or replace the persistent notes for one bundle id about navigation and quirks) |
 
 `phone_elements` normally summarizes off-screen/not-drawn rows with up to five
 labels. Set `include_hidden: true` to see those rows individually, with their
@@ -531,7 +627,7 @@ Send paths through `/agent/input`, `/agent/actions`, or MCP/Flow; the browser `/
 Waypoint paths require 80–2000 ms travel per segment and at most 2000 ms initial hold. The four-coordinate form accepts 1–10000 ms travel and up to 10000 ms hold; the Runner clamps these to 80–2000 ms travel and at most 2000 ms hold. Rebuild the Runner before using paths; older runners return `runner_upgrade_required` without sending a gesture. A failed capability read returns `runner_capability_unavailable` instead; check connectivity before trying again. Flows containing `points` require an updated client and must stay out of the public Flow registry until that release is broadly available.
 
 
-Each of these 26 tools answers in two parts.
+Each of these 43 tools answers in two parts.
 
 * **The text block** is compact and written for the model. It holds the settled
   change after an act tool, one line per element, or a batch's verdict and end
@@ -547,7 +643,8 @@ Code shows it only `structuredContent` on a successful result, and Codex CLI
 shows it both parts.
 
 Three tools differ: `phone_status` and `phone_capabilities` return the JSON
-itself, and `phone_screenshot` returns an image.
+itself, and `phone_screenshot` returns an image. `phone_screen` opens a panel rather than
+answering the model, and `phone_screen_frame` only feeds that panel.
 
 When a result cannot be confirmed, `outcome: "unknown"` comes with
 `retry_safe: false`. Branch on the explicit `retry_safe` boolean, never on
@@ -561,8 +658,62 @@ or `observation_failed` (the read itself broke); `stale: true` means the tree re
 the previous successful read rather than the current screen, and `sparse: true` marks an
 empty or container-only tree, which is never called stable.
 
-Keyboard dismissal, uninstall, and target configuration stay HTTP-only. Full schemas:
+Done/Return keyboard dismissal, uninstall, and target configuration stay HTTP-only;
+`phone_run_steps` has `keyboard_dismiss_only` (an explicit hide-keyboard control only). Full schemas:
 [`crates/mcp/README.md`](../crates/mcp/README.md).
+
+`IPHONE_USE_MCP_TOOLS` in the server's `env` narrows what the model sees: `all` (the
+default), `core` (everything except the six developer tools: `phone_logs`,
+`phone_crashes`, `phone_record`, `phone_install_app`, `phone_set_location`,
+`phone_app_notes`), `readonly` (only the tools annotated read-only, plus `phone_flow_draft`
+and `phone_home_layout`), or a comma list of tool names (`phone_screen` brings
+`phone_screen_frame` along). A hidden tool is neither listed nor callable; a call to one
+is refused with a message that names the setting, and nothing reaches the phone.
+
+### Multi-finger long press and Jev read recovery
+
+`phone_run_steps` and saved flows take `kind:"multi_longpress"`:
+
+```json
+{"kind":"multi_longpress","points":[{"x":0.3,"y":0.5},{"x":0.5,"y":0.5},{"x":0.7,"y":0.5}],"duration_ms":1500}
+```
+
+`points` holds 2–5 distinct normalized coordinates; the array length is the number of
+fingers. Over HTTP (`/agent/input`, `/agent/actions`) the step is `type:"multi_longpress"`.
+The duration defaults to 1000 ms (1–10000 ms). Every point is checked before anything is
+sent, and a failure never degrades to one finger; a plain `longpress` with `fingers:3` is
+refused. The protocol and batching are covered by automated tests; whether a given app
+recognises the gesture still needs a check on hardware.
+
+### Pinch to zoom
+
+Photo croppers and maps that only zoom with two fingers take `kind:"pinch"`
+(HTTP `type:"pinch"`):
+
+```json
+{"kind":"pinch","x":0.5,"y":0.5,"scale":0.7}
+```
+
+`scale` below 1 pinches in (zoom out), above 1 spreads out (zoom in); 0.2–5, not
+within 0.05 of 1. `x`/`y` is the centre (default the screen centre), `angle` the
+finger line in degrees (0 = horizontal), `spread` the wider finger gap as a fraction
+of the shorter screen side (default 0.6), `duration_ms` 100–2000 (default 500). The
+fingers keep out of the screen-edge bands; a pinch that cannot fit is refused before
+anything is sent. Repeat the step for a stronger zoom.
+
+When Jev gets HTTP 504 `runner_source_timeout`, it waits the response's `retry_after_secs`
+(1–60 s) and retries the read once, so the server can answer with a bounded tree; it never
+replays the previous tap. If the read after an action still fails, Jev answers
+`status:"blocked"` with `history` and `last_successful_action` kept, so whoever takes over
+can verify where it stopped.
+
+On an `element_occluded` whose action is confirmed unsent, with the keyboard visible in the
+current read, Jev tries one `DISMISS_KEYBOARD` and reads again. That action uses its own
+`keyboard_dismiss_only` match: only an explicit "hide keyboard" button, never Done, Return
+or Search; with no such button it answers blocked. An older daemon refuses the separate
+action rather than ignoring the guard and pressing Search. It does not clear the search
+text, submit anything or bypass the occlusion check. The keyboard still up, or a second
+occlusion, is blocked; an unknown action outcome never enters this recovery path.
 
 ## Flows and the official flow registry
 
@@ -616,6 +767,12 @@ locators reject it. `present_counts` / `absent_counts` expose the evidence.
 `coverage:unknown` means the provider did not acknowledge completeness;
 known witnesses still prove presence, but shortage stays unproven. Negative
 checks need the new Native completeness marker, including an updated Runner.
+
+When several rows carry the same button, add `within`:
+`{"label":"Delete","within":{"kind":"Cell","label":"Alice"}}` matches only inside
+that cell. If more than one element matches `within`, nothing is tapped and the
+answer is `container_ambiguous`. `value_contains` matches part of the value the
+way `label_contains` matches part of the label.
 
 For a changing label, a locator can use `label_contains:"Download"` together
 with its other fields. Matching is literal and case-sensitive; the fragment
@@ -779,7 +936,7 @@ holds the runner token, logs and PID records. Neither process gets a launchd job
 time and the exact command line. Add `--shutdown` to shut the simulator down too.
 
 `iphone-use setup --simulator <name|udid>` does the same as `simulator start` and skips
-the phone setup. The installer takes `--simulator <name>` too (`curl … install.sh | sh -s --
+the phone setup. The installer takes `--simulator <name>` too (`./install.sh
 --simulator "iPhone 16 Pro"`): after installing, it starts that simulator and registers an
 `iphone-sim` MCP server with Claude Code, and a failure fails the install. Without a phone
 plugged in, the installer's first run points at `simulator start`. `iphone-use doctor` adds one line with the available and booted
@@ -787,8 +944,8 @@ simulators.
 
 The preview doesn't cover these yet:
 
-- `IPHONE_USE_TARGET` isn't stored in an instance plist: the simulator instance runs
-  without launchd, so it doesn't come back after a reboot (run `simulator start` again).
+- The simulator instance runs without launchd, so it doesn't come back after a reboot
+  (run `simulator start` again).
 - Live H.264 video from the runner hasn't been verified on a simulator (MJPEG and
   recordings don't depend on it).
 - Simulators have no camera, App Store apps, real push notifications or Face ID (unless
@@ -861,7 +1018,10 @@ turns that LAN relay on by default once the runner proves it refuses unsigned re
 a runner older than request signing still needs `IPU_RUNNER_ALLOW_LAN=1`. The LAN path is
 signed, not encrypted: someone watching the Wi-Fi can see the screen, but cannot drive
 the phone. `legacy_ios.unplug_ok` in `/agent/status` says whether the cable can be
-pulled.
+pulled and `legacy_ios.wifi_off_ok` whether Wi-Fi can go off without a restart. When the
+path the runner was started over goes away (Wi-Fi off, or the cable pulled) and the other
+one is up, the runner ends with it and the supervisor starts it again over the other path
+in about 15 s.
 On an iPhone X (iOS 16.5) a setup that rebuilt the runner took 141 s (80 s of it the
 build; DDI check 3.7 s, install 12.9 s and launch 7.5 s, all over Wi-Fi); a warm restart
 of an iPhone 12 mini (iOS 15.4.1) takes about 12 s.
@@ -946,48 +1106,126 @@ being replaced.
 iphone-use upgrade --check    # check only; independently review a fixed release and its installer before installation
 ```
 
-The installer resolves the release tag to one commit for helpers and the skill, fetches
-the daemon app from the matching Release asset, checks its SHA-256, installs and
-byte-verifies the skill at `~/.agents/skills/iphone-use` plus its Claude Code discovery
-link, and only then replaces the daemon. A skill failure aborts the upgrade; a later
-daemon failure restores the previous skill. `IPHONE_USE_SKIP_SKILL=1` leaves the skill
-untouched (a degraded install with no compatibility claim). Existing settings
-(`IPHONE_USE_RUNNER_URL`, password, token, UDID) carry over.
-`IPHONE_USE_NO_UPDATE_CHECK=1` (or `USE_NO_UPDATE_CHECK=1`) disables the daily check.
+Network installation of the daemon and runner sources is disabled. Import an
+independently checked trust root, verify a complete signed local release bundle with
+`iphone-use release verify`, then install it with `iphone-use release install --confirm`.
+A SHA-256 sidecar only checks archive integrity; it never substitutes for that trust root.
+Local installation byte-verifies the skill at `~/.agents/skills/iphone-use` and its
+Claude Code discovery link before replacing the daemon. A skill failure aborts the
+upgrade; a later daemon failure restores the previous skill.
+`IPHONE_USE_SKIP_SKILL=1` leaves the skill untouched (a degraded install with no
+compatibility claim). Existing settings (`IPHONE_USE_RUNNER_URL`, password, token,
+UDID) carry over. Upgrades never queue a detached runner build; explicit setup owns
+that lifecycle. `IPHONE_USE_NO_UPDATE_CHECK=1` (or `USE_NO_UPDATE_CHECK=1` /
+`USE_NO_AUTOUPDATE=1`) disables the daily version check.
 
 On install the app keeps a valid existing signature and repairs an invalid one with
 keychain-free ad-hoc signing; the daemon holds no macOS permission grant that a new
 signature could invalidate.
+
+### Command line
+
+Besides `setup`, `doctor`, `status`, `try`, `login`, `upgrade`, `remote` and `setup-app`,
+`iphone-use` has:
+
+| Command | What it does |
+|---|---|
+| `iphone-use files receive\|status\|stop\|result` | Receive a file the person explicitly saved to the runner's Files inbox (Save to Files on the phone); run `receive` after the save completes. Needs Xcode's CoreDevice tools. |
+| `iphone-use home-layout backup [file]`, `apply <file>`, `restore [file]` | Back up or replace the Home Screen layout (icon-state plist); `restore` with no file takes the newest automatic backup, every write backs up what it replaces first, `--dry-run` prints the preview only. Needs `IPHONE_USE_UDID`. |
+| `iphone-use metrics [--owner <id>] [--json]` | Per-run task metrics: HTTP calls (not model turns), batches, observed actions, failures and p50/p95. |
+| `iphone-use test <suite> …` | Run a YAML/JSON test suite on the phone (setup, then cases of steps and asserts); exit 0 passed, 1 a case failed, 2 the suite is invalid or the phone cannot be driven. The flags are `iphone-use-mcp test`'s; see [`testing.md`](testing.md). |
+| `iphone-use schedule add\|list\|runs\|run\|enable\|disable\|rm …` | Scheduled flows and test suites, the CLI for `/agent/schedules` ([reference](agent-reference.md#http-api)). |
+| `iphone-use device info\|ddi\|runner-status --udid <UDID> [--port 8100]` | Read the phone straight over usbmuxd: name and iOS, developer disk image state, or the runner's `/status` on its device port (exit 1 when nothing answers yet). |
+
+`metrics`, `test` and `schedule` take `--instance <name>` for a second phone (default:
+`IPHONE_USE_INSTANCE`).
 
 ### Configuration
 
 Earlier releases named these `PHONE_REMOTE_*`. Those names still work, in the
 environment and in an existing LaunchAgent plist; when both are set,
 `IPHONE_USE_*` wins, and the next `install.sh` run writes the new names.
+`IPHONE_USE_INTERNAL_TEST_*` variables are the test suite's and are not listed.
+
+**Daemon** (the LaunchAgent plist's `EnvironmentVariables`, or the environment of
+`iphone-use serve`):
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `IPHONE_USE_HOST` / `IPHONE_USE_PORT` | `127.0.0.1` / `44321` | Listen address and port; changing to a wildcard does not authorize remote plaintext HTTP. |
+| `IPHONE_USE_BASE_PATH` | *(none)* | Serve pages under a path prefix (`/lab`) for several daemons on one host; see [A second phone](#a-second-phone-named-instances). The API stays unprefixed. |
 | `IPHONE_USE_PASSWORD` | *(none)* | Browser login; doubles as the agent bearer only when no agent token is set. |
 | `IPHONE_USE_AGENT_TOKEN` | *(none)* | Dedicated agent bearer. When set, it is the **only** accepted bearer. |
+| `IPHONE_USE_SESSION_TTL` | `28800` (8 h) | How long a browser session cookie lives. `0` or an invalid value falls back to the default; there is no "never ends". |
 | `IPHONE_USE_UDID` | detected and persisted by the installer | Canonical iPhone for the managed runner and destructive commands. Requests cannot switch it; change the deployment and restart. Pass the same value as `IPU_RUNNER_UDID` to setup. |
-| `IPHONE_USE_RUNNER_URL` / `IPHONE_USE_RUNNER_MJPEG_URL` | `http://127.0.0.1:8100` / `:9100` | Runner control and MJPEG loopbacks (any WebDriverAgent-compatible endpoint works). Control fails closed when unreachable. |
+| `IPHONE_USE_BACKEND` | `direct` | Written by setup. `direct` drives the phone through the device runner and is the only backend; `mirror` (iPhone Mirroring, removed in v0.9) is refused with a warning and served over the runner. |
+| `IPHONE_USE_SIMULATOR` | *(unset)* | The simulator this daemon drives (preview; set by `simulator start`). Device services then go through `simctl`; see [Simulators](#simulators-preview). |
+| `IPHONE_USE_RUNNER_URL` / `IPHONE_USE_RUNNER_MJPEG_URL` | `http://127.0.0.1:8100` / `:9100` | Runner control and MJPEG loopbacks (any WebDriverAgent-compatible endpoint works). Control fails closed when unreachable. The installer requires both or neither for an external runner; it never mixes a remote control URL with a loopback video one. |
 | `IPHONE_USE_RUNNER_MANAGED` | on for loopback endpoints | Whether this daemon owns the runner supervisor/relay lifecycle. |
 | `IPHONE_USE_PREWARM` | on | `0` turns pre-warm off (see Lifecycle). `IPHONE_USE_PREWARM_RECENT_SECS` (default `3600`) is how recently an agent must have driven the phone; `IPHONE_USE_PREWARM_INTERVAL_SECS` (default `600`) limits each trigger. |
 | `IPHONE_USE_IDLE_RELEASE_SECS` | `300` | Stop the runner and park its supervisor after this many idle seconds; the next agent request starts it again. `0` keeps the runner up, at the cost of a passcode prompt each time iOS kills it. |
 | `IPHONE_USE_IDLE_RELEASE` | *(unset)* | `force` releases idle runners even on a phone whose next start needs a person (a passcode phone, or one that cannot start over Wi-Fi); see `keep_runner_alive` in Lifecycle. |
 | `IPHONE_USE_KEEP_AWAKE_SECS` | `120` | Keep the phone from auto-locking while it is driven and for this many seconds after the last request (a hold, a live view or an owner lease also keep it awake). The runner presses F13, a key iOS ignores, every 10 s and never touches a locked phone. `0` turns it off. |
 | `IPHONE_USE_OWNER_LEASE_SECS` | `300` | How long an `X-Phone-Owner` lease lives without a refreshing request. |
+| `IPHONE_USE_AUTO_FOCUS` | on | `0` turns off the automatic Do Not Disturb: with the `focus_on`/`focus_off` intents installed, an agent session's first control request turns DND on (at a quiet moment, never over a Focus the person chose) and giving the phone back turns it off. |
+| `IPHONE_USE_SOURCE_MAX_NODES` | `1000` | Node count above which a tree read is kept "lite" (without `isVisible`). A daemon-side threshold only; the runner itself caps every read at 5000 nodes and 64 levels. |
+| `IPHONE_USE_IMAGE_BUDGET_BYTES` | `3500000` | Size cap for an `/agent/elements` answer that attaches a screenshot (the vision fallback for an unusable tree): the image is tried at 1200, 800 and 500 px until the whole JSON fits under a standard client's 4 MB read limit, so text is never pushed out by an image. |
+| `IPHONE_USE_H264_PASSTHROUGH` | on | `0` always re-encodes the runner's H.264 on the Mac instead of passing the phone's stream through. |
+| `IPHONE_USE_RUNNER_SNAPSHOT_MAX_DEPTH` | runner default 64 | Applies to an external WebDriverAgent only; the device runner bounds its own tree reads (depth ladder, 5000 nodes). |
+| `IPHONE_USE_RUNNER_SNAPSHOT_TIMEOUT_S` | — | Same: WebDriverAgent only. |
+| `IPHONE_USE_ELEMENTS_AFFORDANCES` | off | `1` adds sparse `actions`, `selected`, `min`/`max` to `/agent/elements` rows. |
+| `IPHONE_USE_ELEMENTS_TRAITS` | off | `1` also emits raw accessibility trait names. |
+| `IPHONE_USE_FLOWS_DIR` | `~/.iphone-use/flows` | The local flow store (mode 0700) the daemon, `iphone-use-mcp` and schedules share. |
+| `IPHONE_USE_FLOWS_REPO` | `leeguooooo/iphone-use-flows` | The registry (`owner/name`) that `flow publish` opens pull requests on and `flow report` files issues in (both through `gh`). |
+| `IPHONE_USE_NO_UPDATE_CHECK` | off | Skip the daily release check. |
+| `IPHONE_USE_TELEMETRY` | off in this build | Anonymous usage telemetry sends nothing unless a project token is configured (`IPHONE_USE_TELEMETRY_TOKEN`); `0`/`false`/`off`/`no`, or `DO_NOT_TRACK=1`, keeps it off regardless. See [`telemetry.md`](telemetry.md). |
+| `IPHONE_USE_TAILNET_BIN` / `IPHONE_USE_CLOUDFLARED` | next to `iphone-use` / PATH, then Homebrew | The remote-access helpers (see Control from anywhere). Their settings are not environment variables but `~/.iphone-use/remote/remote.json`, written by `iphone-use remote`. |
+
+**Setup and the device runner** (`iphone-use setup`, `~/.iphone-use/setup-runner.sh`; the
+supervisor plist remembers what it needs for reconnects and upgrades):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `IPU_RUNNER_UDID` | the one USB iPhone | Which phone to set up; required when several are plugged in. Same value as `IPHONE_USE_UDID`. |
+| `IPU_RUNNER_TEAM_ID` | Xcode's last-selected team | The Apple development team that signs the runner. Named instances inherit the default instance's. |
+| `IPU_RUNNER_BUNDLE_ID` | derived from the team id | The runner's bundle id. |
+| `IPU_RUNNER_ASC_KEY_PATH` / `IPU_RUNNER_ASC_KEY_ID` / `IPU_RUNNER_ASC_ISSUER_ID` | *(none)* | App Store Connect API key (absolute `.p8` path, key id, issuer id; all three) that signs without an Xcode account. Required for iOS 15/16 phones. |
+| `IPU_RUNNER_PORT` / `MJPEG_PORT` | `8100` / `9100` (named instances: derived) | The Mac-side relay ports for runner control and video; they must differ. |
+| `IPU_RUNNER_TRANSPORT` | `auto` | `auto`: off USB, reach the phone through CoreDevice's encrypted Wi-Fi tunnel (USB preferred); `usb` requires the cable. |
+| `IPU_RUNNER_ALLOW_LAN` | off | `1` adds the plain, unencrypted LAN relay to the phone's address; a trusted, isolated network only. It never changes which phone is picked. |
+| `IPU_RUNNER_EXIT_NOTICE` | `auto` | Whether the runner may show the on-phone exit notice: `auto` uses an existing notification permission only, `1` asks for it, `0` never. |
+| `IPU_RUNNER_KEEPALIVE` | set by the supervisor plist | `1` marks the launchd-run copy of the setup script that keeps the runner alive. Not meant to be set by hand. |
 | `IPU_RUNNER_SRC` | `~/.iphone-use/runner` | Device runner sources setup builds (a repo checkout's `scripts/setup-runner.sh` uses its own `runner/`). Persisted only when not the default. |
 | `IPU_RUNNER_REBUILD` | off | `1` makes the next setup ignore the recorded runner product and build again. |
 | `IPU_EMBED` | on | `0` builds the device runner without the on-phone daemon. Persisted for the supervisor. |
 | `IPU_EMBED_LIB` | `~/.iphone-use/runner/embed/libipu_embed.a` | The on-phone daemon library setup links into the runner (absolute path). A repo checkout builds it with `scripts/build-ios-embed.sh`; none found builds the plain runner. Persisted for the supervisor. |
 | `IPU_DAEMON_HOST` | `127.0.0.1` | Where the daemon inside the runner listens on the phone; `0.0.0.0` lets other devices drive this phone through it (its token is still required). Persisted for the supervisor. |
-| `IPHONE_USE_RUNNER_SNAPSHOT_MAX_DEPTH` | runner default 64 | Applies to an external WebDriverAgent only; the device runner bounds its own tree reads (depth ladder, 5000 nodes). |
-| `IPHONE_USE_RUNNER_SNAPSHOT_TIMEOUT_S` | — | Same: WebDriverAgent only. |
-| `IPHONE_USE_ELEMENTS_AFFORDANCES` | off | `1` adds sparse `actions`, `selected`, `min`/`max` to `/agent/elements` rows. |
-| `IPHONE_USE_ELEMENTS_TRAITS` | off | `1` also emits raw accessibility trait names. |
-| `IPHONE_USE_NO_UPDATE_CHECK` | off | Skip the daily release check. |
+| `IPHONE_USE_XCODE` | the selected Xcode | This phone's own `Xcode.app` (`iphone-use setup --xcode`), for a phone whose iOS needs a different Xcode than the Mac's default. |
+| `IPHONE_USE_LEGACY_LAUNCH` | next to the binary, else the installed app | The `iphone-use-legacy-launch` helper that starts the runner on iOS 15/16. |
+| `IPHONE_USE_DDI_BASE_URL` | Apple's | An `https://` mirror for the iOS 15/16 developer disk images setup downloads. |
+| `IPHONE_USE_APP_SRC` | the release's `iphone-use-app.tar.gz` | A checkout to build the native iOS app from (`iphone-use setup-app`); see [Install the app](#install-the-app). |
+
+**Installer and upgrade checks** (`install.sh`, notification-only scheduled checks):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `IPHONE_USE_NO_SETUP` | off | `1` (or `--no-setup`) skips the phone step on a first install; upgrades never run it. |
+| `IPHONE_USE_SKIP_SKILL` | off | `1` leaves the agent skill untouched (a degraded install with no compatibility claim). |
+| `IPHONE_USE_AUTO_UPDATE` | off | Legacy setting; the installer always retires executable upgrades. `1` cannot enable them; see [Upgrade](#upgrade). |
+| `IPHONE_USE_AUTO_UPDATE_JOB` | *(unset)* | Legacy active installer marker: disables future job launches without terminating the current transaction. It never authorizes downloaded code. |
+
+**MCP server and CLI** (the client's `env` for `iphone-use-mcp`, or the shell):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `IPHONE_USE_URL` | read from the LaunchAgent | The daemon to talk to (`http://127.0.0.1:44321`; a named instance's port). |
+| `IPHONE_USE_TOKEN` | read from the LaunchAgent | The agent bearer (`IPHONE_USE_AGENT_TOKEN`'s value). |
+| `IPHONE_USE_INSTANCE` | `default` | Which daemon/phone pair the CLI and MCP server address (`--instance` on the CLI). |
+| `IPHONE_USE_OWNER` | `mcp-<pid>` | The `X-Phone-Owner` the MCP server and `flow run` send; the owner lease is per value. |
+| `IPHONE_USE_MCP_TOOLS` | `all` | Which tools the MCP server lists and accepts: `core` (no developer tools), `readonly`, or a comma list; see [MCP server](#mcp-server). |
+| `IPHONE_USE_MCP_STRUCTURED` | `slim` | `full` sends the daemon's whole JSON as `structuredContent`, `off` none. |
+| `IPHONE_USE_MCP_PREWARM` | off | `1` lets the MCP server ask the daemon to pre-warm the runner when it starts; off so that discovery and idle conversations never wake a phone. |
+| `IPHONE_USE_MCP_TOKEN` | *(none)* | With `iphone-use-mcp --listen`: the bearer HTTP clients must send; required off loopback. |
 
 ## Security
 
@@ -1005,10 +1243,12 @@ credentials.
   Mac; the iOS 15/16 LAN relay and `IPU_RUNNER_ALLOW_LAN=1` are plain HTTP, so screenshots,
   element trees and video are readable by anyone who can see that Wi-Fi traffic. Anyone
   who can read your user's files on the Mac can read the token.
-- From outside the LAN, reach `44321` through an authenticated HTTPS reverse proxy or a
-  trusted VPN/tunnel (Tailscale, for example) — never by exposing the runner's ports. The daemon
-  serves plain HTTP, honours `X-Forwarded-Proto`, and sets an `HttpOnly` +
-  `SameSite=Lax` session cookie.
+- From outside the LAN, use `iphone-use remote` ([Control from anywhere](#control-from-anywhere-tailscale--cloudflare-tunnel))
+  or your own authenticated HTTPS reverse proxy or VPN — never expose the runner's ports.
+  The daemon serves plain HTTP, honours `X-Forwarded-Proto`, and sets an `HttpOnly` +
+  `SameSite=Lax` session cookie (`Secure` behind HTTPS). A quick tunnel's address is
+  public: anyone who learns it reaches the login page, so keep the password strong and
+  turn the tunnel off when you do not need it (`iphone-use remote cloudflare off`).
 - The owner lease (`X-Phone-Owner`) is coordination between cooperating sessions, not a
   security boundary.
 - Do not leave payment apps, private chats, or 2FA screens open while exposing access.
@@ -1117,6 +1357,22 @@ iPhone:
 6. `releasing → released → reconnecting → ready` is observed, plus lock/unlock, USB reconnect, Mac restart, runner renew/reinstall, and no silent target change on a multi-device Mac.
 7. On an isolated network, record whether the phone's IP exposes unauthenticated `8100/9100`.
 
+## Other documents
+
+- [`agent-reference.md`](agent-reference.md) — the agent-facing reference (also served at
+  `/agent/reference`): states, HTTP API, actions, flows.
+- [`agent-task.md`](agent-task.md) — `/agent/task`: one goal handed to the daemon, on the
+  Mac or on the phone itself.
+- [`testing.md`](testing.md) — rerunnable test suites (`iphone-use test`).
+- [`telemetry.md`](telemetry.md) and [`privacy.md`](privacy.md) — what leaves the Mac, and how
+  to turn it off.
+- [`security/`](security/centralized-scan-review.md) — the 2026-10-17 plugin-catalog scan
+  review and the changes it led to.
+- Historical, kept for the record and not maintained:
+  [`measurements/`](measurements/agent-loop-ab-2026-10-07/README.md) (single calls vs one
+  batch, 2026-10-07), [`promo/`](promo/README.md) (the promo film, recorded with v0.17.14)
+  and [`discoverability/`](discoverability/README.md) (search and AI-discovery notes).
+
 ## Feedback
 
 Rough edge? [Open an issue](https://github.com/leeguooooo/iphone-use/issues). AI agents
@@ -1127,3 +1383,40 @@ user's consent) when the API misleads them, and to send flow problems to the
 ## License
 
 [PolyForm Shield 1.0.0](../LICENSE). This project is source-available. Non-competing use, modification and distribution are permitted subject to the license; using the software to provide a competing product or service, including a free one, is prohibited. See [licensing scope and third-party notices](../LICENSING.md).
+
+## Connect back to your Mac over the Internet (experimental)
+
+Use the same signed Runner for ordinary USB/Wi-Fi launches and for manual launches away from the Mac. Build the Runner with the embedded daemon and install matching `iphone-use` and `iphone-use-mcp` executables side by side. Keep the Mac awake. This mode needs no VPS.
+
+1. Use a stable HTTPS hostname you control with WebSocket upgrades. Avoid temporary tunnel names that can be reassigned. Forward only `/t/<32 lowercase hex digits>` to `http://127.0.0.1:44430`. Treat the TLS terminator as a controller. It can read traffic, send actions and forge replies on an established connection. It could even keep its side of the socket open after the Runner exits. Disable sensitive logging and rate-limit upgrades there. Never publish the local agent port 44431.
+2. With the unlocked phone paired and reachable via Apple device services, stop the running Runner. Use a dedicated instance and the full installed UI test bundle identifier.
+
+```sh
+iphone-use remote --instance remote-mac connect-back pair --url https://phone.example.org --device "$UDID" --bundle-id "$RUNNER_BUNDLE_ID"
+iphone-use remote --instance remote-mac connect-back serve
+```
+
+3. Leave the receiver running. Open the Runner icon on the unlocked phone, grant network access if prompted, then start the following command as your MCP client's stdio server.
+
+```sh
+iphone-use remote --instance remote-mac connect-back mcp
+```
+
+Check `phone_status` for `drivable` and read the screen before acting. Inspect the result after a dropped reply. The receiver never replays an action. A truncated response has an unknown outcome and requires a readback. It buffers finite replies up to 32 MiB. Multipart streams and invalid or oversized replies cancel only that request. Operation deadlines come from the caller.
+
+The receiver and the phone both check an explicit method and route list. Use this path for interactive work such as app lookup, reading the screen, input and releasing control. Use a direct connection for login, account or daemon pairing, saved flow and app-note writes, home layout changes and all schedule commands, including enable/disable (PATCH). A paired launch does not start the scheduler. Each new enrollment has a separate state directory and cannot pick up jobs from an earlier pairing. Revoking access cannot undo actions already delivered to apps.
+
+A host launch with a Runner token keeps the existing direct path. Quit the active Runner before switching. Manual sessions expire after five idle minutes unless a daemon hold is in effect. Clearing or expiring a hold restores normal idle checks. Only paired agent requests other than status checks count as activity. Tunnel pings and background daemon polling do not reset the clock. After a locked redial, unlock the phone to let the Runner read the protected enrollment again. A stopped Runner must be opened locally. Signing and renewal still require local setup.
+
+### Pairing and revocation
+
+- Keep the CLI, embedded daemon and Runner on matching builds. Each successful `pair` replaces the enrollment ID, tunnel key and Mac MCP bearer. Restart the receiver and MCP, then reopen the Runner. A fresh challenge verifies the phone on each connection before it can replace the previous socket. The upgrade uses a derived token, so a recorded upgrade alone cannot open a fresh session. Drafts before 037c3d28 sent the key through the TLS endpoint. Treat that key as exposed until re-pairing or revocation. Re-pair when upgrading. The Mac bearer stays on the Mac. The phone accepts only `/agent/` requests on this path and adds its own per-launch loopback credential.
+- The `paired_snapshot` list only supports app lookup. Pair again locally to update names. Remote refresh reloads the saved list. Launching by explicit bundle ID on iOS does not consult the list, so a newly installed app can launch before the next pair. Live Apple device services still need a local connection.
+- To unpair, stop the receiver, quit the Runner, connect locally and run `iphone-use remote --instance remote-mac connect-back forget`. The phone enrollment is cleared first. A failed transfer preserves the Mac pairing. Pair and forget operations are serialized across instances for the same Mac user. The Mac checks the current enrollment before clearing it. Coordinate handoffs across different Macs or users. The file check and the device write are separate operations. If interrupted after a device write, pair again to restore both copies, or finish revoking the Mac copy with `forget --local`.
+- If the phone is lost or unavailable, use `iphone-use remote --instance remote-mac connect-back forget --local`. This revokes the Mac side without contacting the device. The running receiver checks for replacement or removal every second and stops. The device copy remains. Closing a separate compromised TLS endpoint or disabling its route is still necessary. Clear the old enrollment locally when the phone is available again.
+
+## 修订记录
+
+| 修订时间 | 修订摘要 |
+| --- | --- |
+| 2026-12-28 16:09:40 +08:00 | 合并 v0.39.1 使用指南，保留签名离线安装、独立信任根、通知型更新和共享 App 实例语义，明确升级不启动后台 Runner 构建。 |

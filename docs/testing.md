@@ -140,7 +140,7 @@ verified on every Xcode yet; see [the design note](research/2026-10-simulator-su
 # .github/workflows/ui-tests.yml
 jobs:
   ui-tests:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Use the pre-provisioned, reviewed iphone-use installation
@@ -185,6 +185,9 @@ The daemon keeps a list of schedules: a cron line plus a flow or a suite to run.
 # weekdays at 9:00, local time
 iphone-use-mcp schedule add --cron "0 9 * * 1-5" --test ~/suites/smoke.yaml --name "morning smoke"
 iphone-use-mcp schedule add --cron "@daily" --flow health/export-all-zh-cn
+# 8:00 plus a random 0-30 minutes, a different time each day
+iphone-use-mcp schedule add --cron "0 8 * * *" --flow myapp/check-in --jitter-mins 30
+iphone-use-mcp schedule update ID --jitter-mins 15
 iphone-use-mcp schedule list
 iphone-use-mcp schedule runs [ID]
 iphone-use-mcp schedule run ID              # queue a run now
@@ -199,6 +202,16 @@ buttons and a form for new schedules.
 `*`, `a-b`, lists, `*/n` and `@hourly`, `@daily`, `@weekly`, `@monthly` all work. Sunday is
 0 or 7.
 
+**Random start time.** `--jitter-mins N` (`jitter_mins`, 0–60, default 0) starts each run at
+the cron minute plus a random offset between 0 and N minutes, to the second. The offset is
+drawn when the occurrence is planned and saved, so `next_run_at` (in `schedule list` and
+`GET /agent/schedules`) is the real start time and a daemon restart does not draw it again;
+`next_cron_at` is the cron minute it came from. Everything below counts from that start
+time: the window, postponing, waiting for unlock and the missed verdict. N must be shorter
+than the gap between two fire times of the cron line (`0 * * * *` allows up to 59), so a
+run always starts before the next occurrence. Changing it with `schedule update` re-draws
+the offset of the occurrence already planned, from the same cron minute.
+
 ### What happens at the scheduled time
 
 The scheduler reads `/agent/status` like any careful agent before starting:
@@ -209,7 +222,7 @@ The scheduler reads `/agent/status` like any careful agent before starting:
 | owned by another session, or someone is watching it live | is **postponed** and tried again every 3 minutes |
 | locked | **waits for unlock** and starts once the phone is unlocked |
 | released after idle | reconnects first, which may make iOS ask for the passcode |
-| still not free when its window closes (default 60 minutes, `--window-mins`) | is recorded as **missed** |
+| still not free when its window closes (default 60 minutes after the planned start, `--window-mins`) | is recorded as **missed** |
 
 A run is never stacked on top of an unfinished one. That occurrence is recorded as
 **skipped**. If the daemon was down at the scheduled time and comes back within the window,
@@ -237,8 +250,8 @@ Every call takes the usual bearer token or signed-in browser. A mutation also ne
 | Call | |
 |---|---|
 | `GET /agent/schedules` | the schedules, each with `next_run_at` and `last_run` |
-| `POST /agent/schedules` | `{cron, kind: "flow"\|"test", target, inputs?, confirm_side_effects?, name?, webhook?, window_mins?, enabled?}` → `201`; `400` `invalid_cron` / `invalid_target` / `confirm_required` / … |
-| `PATCH /agent/schedules/:id` | `{enabled: bool}` |
+| `POST /agent/schedules` | `{cron, kind: "flow"\|"test", target, inputs?, confirm_side_effects?, name?, webhook?, window_mins?, jitter_mins?, enabled?}` → `201`; `400` `invalid_cron` / `invalid_target` / `invalid_jitter` / `confirm_required` / … |
+| `PATCH /agent/schedules/:id` | `{enabled?: bool, jitter_mins?: 0-60}` |
 | `DELETE /agent/schedules/:id` | removes it and its history |
 | `POST /agent/schedules/:id/run` | queue a run now → `202`; `409 run_open` when one is already queued or running |
 | `GET /agent/schedules/:id/runs`, `GET /agent/schedules/runs` | run history, newest first |
@@ -254,3 +267,9 @@ PR. It also skips a parked phone on purpose, so nobody is asked for a passcode a
 schedule covers the running part. To check that a set of flows still works on your phone
 every morning, put them in a suite as `{kind: flow, id: …}` steps and schedule the suite. The
 registry upkeep stays with the canary job for now.
+
+## 修订记录
+
+| 修订时间 | 修订摘要 |
+| --- | --- |
+| 2026-12-28 16:46:41 +0800 | 合入 v0.39.1 正式版文档；保留本地安全加固、无线重连及安装迁移约束，实际验收见本轮升级记录。 |

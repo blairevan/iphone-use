@@ -21,10 +21,12 @@
   "phone_login",
   "phone_logs",
   "phone_metrics",
+  "phone_ocr",
   "phone_read_value",
   "phone_reconnect",
   "phone_record",
   "phone_release_owner",
+  "phone_request_control",
   "phone_run_end",
   "phone_run_start",
   "phone_run_steps",
@@ -41,5 +43,6 @@
   "phone_tap",
   "phone_tap_element",
   "phone_tap_label",
+  "phone_tap_text",
   "phone_type"
 ]

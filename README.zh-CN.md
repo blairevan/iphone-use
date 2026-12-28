@@ -19,17 +19,18 @@ Claude Code、Codex 或任何 MCP 客户端都能用它把屏幕读成文字，�
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> ·
-  <strong>简体中文</strong>
+  <a href="README.md">English</a> · <a href="#安装">安装</a> · <a href="#接到-agent-上">接入 Agent</a> · <a href="#工作原理">工作原理</a> · <a href="#安全与隐私">安全与隐私</a> · <a href="https://iphone-use.leeguoo.com/">官网</a>
 </p>
 
-<p align="center"><strong>官网与文档：<a href="https://iphone-use.leeguoo.com/">iphone-use.leeguoo.com</a></strong></p>
+**第一次连接**　准备一台装有 Xcode 的 Mac（macOS 15+）和一台已解锁的 iPhone（iOS 15+）。先用 USB 连接，在 Mac 上运行安装命令。
 
 **安全加固版本：无人值守升级默认关闭；不再执行网络下载的安装脚本。** 首次安装请先审查固定版本源码，在本地构建并用 `scripts/make-app.sh` 打包 `iPhoneUse.app`，再运行下列命令。已有验证器时，使用[独立信任根与签名离线发布包](docs/security/signed-releases.md)，不能把下载站旁边的哈希当作发布者身份。远程入口默认关闭，需[显式配置 HTTPS](docs/security/remote-access.md)。
 
 ```bash
 bash install.sh ./iPhoneUse.app --no-setup
 ```
+
+安装后运行 `iphone-use status`。想验证一次实际操作，运行 `iphone-use try`，它会打开「设置」、读取屏幕，再回到主屏幕。
 
 https://github.com/user-attachments/assets/6192e8a6-ab2d-4dfc-b2e9-2c971f527d55
 
@@ -59,10 +60,6 @@ https://github.com/user-attachments/assets/6192e8a6-ab2d-4dfc-b2e9-2c971f527d55
 
 普通问题和功能建议仍可在 GitHub 提交。咨询时请勿附上密码、验证码或私人账号数据。
 
-MCP 调用可用 `instance:"i13"` 选择已安装的本机实例，读屏和输入均支持；
-`phone_instances` 只读列出实例，不重连。省略参数仍使用启动时配置的 daemon，
-实例缺失时直接报错，不改选其他手机。见[按调用选择实例](crates/mcp/README.md#selecting-an-installed-instance-per-call)。
-
 ## 为什么用 iphone-use
 
 - **任何 App 都能操作，不需要 API。** 健康、银行、支付（包括禁止截屏的）、微信这类聊天 App，以及你自己在测的 App。
@@ -89,14 +86,7 @@ agent 可以直接按名字打开 App（`launch_app {"app": "健康"}`），一�
 
 ## 工作原理
 
-```text
- Claude Code / Codex / 任何 MCP 客户端 ─MCP──┐
- 脚本和其他 agent ─────────────────────HTTP──┤
-                                             ▼
-                          Mac 上的 iphone-use 守护进程 ──USB 或 Wi-Fi──▶ iPhone 上的 XCTest runner
-                                             ▲
- 你，用浏览器或 iOS App ─────────────────────┘
-```
+![助手通过 Mac 连接真实 iPhone](assets/connection.zh-CN.svg)
 
 每台手机在 Mac 上对应一个守护进程。它把屏幕读成无障碍树（文字，不是像素），通过装在手机上的小型 XCTest runner 发送点击和输入，并在画面稳定后才返回结果。agent 和人走的是同一个守护进程，同一时间只有一方在用手机。
 
@@ -154,14 +144,18 @@ codex plugin marketplace add leeguooooo/iphone-use && codex plugin add iphone-us
 给 agent 用的同一个守护进程，也让你自己远程操作手机：
 
 - **用浏览器。** 实时画面是手机自己编码的 H.264：局域网里原生分辨率约 50 fps，网络慢时有省流模式。单击是点击，拖动是滑动，按住是长按，滚轮和触控板能滚动。点一下画面就能用你的输入法直接往手机里打字，⌘V 能粘贴。「控件」面板列出屏幕上的元素，可以按名字点；「流程」面板能把你的操作录成可重放的 flow。页面语言跟随浏览器（中文或英文），侧栏可以切换。
-- **用另一台 iPhone。** iOS 原生 App（最低部署版本 iOS 15）在 Mac 网页上扫个码就配对，不用输地址和密码。用系统硬件解码播放画面，多台手机之间随时切换。
+- **用另一台 iPhone。** 从 [App Store 下载 Phone Use Remote](https://apps.apple.com/app/id6818495822)，扫描 Mac 上 iphone-use 页面里的二维码，就能看到所连 iPhone 的实时画面，用手指点按、滑动，也能输入文字。配对前可以先试用内置演示。
 - **禁止截屏的页面也能操作。** 银行、支付类 App 会把截屏画面涂黑，这时你看到的是屏幕元素的实时线框图，而不是一片空白，照样可以点着操作。
-- **在外面也能连。** 通过带鉴权的 HTTPS 反向代理或 Tailscale 这类 VPN 连到 Mac，就能在外网控制手机（[安全说明](docs/guide.zh-CN.md#安全)）。
+- **任意网络都能连。** `iphone-use remote tailscale on` 让手机以独立设备的身份加入你的 tailnet（Mac 上不用装 Tailscale App），`iphone-use remote cloudflare on` 开一条 Cloudflare Tunnel。之后在蜂窝或任何 Wi-Fi 下，浏览器打开它给的地址、App 扫 `iphone-use remote pair` 的二维码，或者让 agent 连这个地址都行（[详细说明](docs/guide.zh-CN.md#在任意网络远程控制tailscale--cloudflare-tunnel)）。
 - **不会撞车。** 一台手机同一时间只有一个使用者。你在操作时，agent 会等着，或被告知手机在谁手里；反过来也一样。
 
 整个过程不动 Mac：不抢窗口焦点，鼠标也不会被移走。
 
 ## 接到 agent 上
+
+MCP 调用可用 `instance:"i13"` 选择已安装的本机实例，读屏和输入均支持；
+`phone_instances` 只读列出实例，不重连。省略参数仍使用启动时配置的 daemon，
+实例缺失时直接报错，不改选其他手机。见[按调用选择实例](crates/mcp/README.md#selecting-an-installed-instance-per-call)。
 
 Mac 上的守护进程负责操作手机，对外提供三种入口：
 
@@ -229,7 +223,7 @@ curl -s -H "$AUTH" -H "$CTL" -X POST "$HOST/agent/input?return=delta" \
   -d '{"type":"tap","element":7,"snapshot":"…"}'            # 点击，并返回界面变化（约 2 秒）
 ```
 
-给开发和测试用的功能也在同一套工具里：读取手机日志和崩溃报告、录屏保存为 MP4、安装测试包（`.ipa`、`.app` 或 https 链接）、模拟定位，以及按 App 记录经验笔记，agent 进入该 App 时会自动读到。`IPHONE_USE_MCP_TOOLS=readonly` 只开放读取类工具；`iphone-use-mcp --listen 127.0.0.1:端口` 可以通过 HTTP 提供 MCP。监听 127.0.0.1 时只有本机能连；其他机器上的客户端要通过带认证的隧道访问，或者监听其他地址并设置 `IPHONE_USE_MCP_TOKEN`（非回环地址必须设置）。
+给开发和测试用的功能也在同一套工具里：读取手机日志和崩溃报告、录屏保存为 MP4、安装测试包（`.ipa`、`.app` 或 https 链接）、模拟定位，以及按 App 记录经验笔记，agent 进入该 App 时会自动读到。`IPHONE_USE_MCP_TOOLS=core` 去掉这些开发者工具，`readonly` 只开放读取类工具；`iphone-use-mcp --listen 127.0.0.1:端口` 可以通过 HTTP 提供 MCP。监听 127.0.0.1 时只有本机能连；其他机器上的客户端要通过带认证的隧道访问，或者监听其他地址并设置 `IPHONE_USE_MCP_TOKEN`（非回环地址必须设置）。
 
 手边没有手机？开发时可以用同样的方式操作 iOS 模拟器（预览，需要 Xcode）：`iphone-use simulator start "iPhone 16 Pro"` 会编译并启动所需的一切，然后用 `claude mcp add iphone-sim -e IPHONE_USE_INSTANCE=sim -- iphone-use-mcp` 把 agent 接上去。详见[模拟器](docs/guide.zh-CN.md#模拟器预览)。
 
@@ -317,3 +311,9 @@ iphone-use 侧重真机 runner、明确的动作结果和确定性流程回放�
 ## 作者
 
 **郭立（Guo Li / leeguoo）** 开发 —— [leeguoo.com](https://leeguoo.com/about) · [GitHub](https://github.com/leeguooooo) · [X](https://x.com/leeguooooo) · 更多工具见 [*-use 家族](https://github.com/leeguooooo/plugins)。
+
+## 修订记录
+
+| 修订时间 | 修订摘要 |
+| --- | --- |
+| 2026-12-28 16:46:41 +0800 | 合入 v0.39.1 正式版文档；保留本地安全加固、无线重连及安装迁移约束，实际验收见本轮升级记录。 |

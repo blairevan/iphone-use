@@ -19,17 +19,18 @@ Claude Code, Codex or any MCP client reads the screen as text, taps, types and s
 </p>
 
 <p align="center">
-  <strong>English</strong> ·
-  <a href="README.zh-CN.md">简体中文</a>
+  <a href="README.zh-CN.md">简体中文</a> · <a href="#install">Install</a> · <a href="#use-it-from-an-agent">Connect an agent</a> · <a href="#how-it-works">Architecture</a> · <a href="#safety-and-privacy">Safety</a> · <a href="https://iphone-use.leeguoo.com/en/">Website</a>
 </p>
 
-<p align="center"><strong>Website and docs: <a href="https://iphone-use.leeguoo.com/en/">iphone-use.leeguoo.com</a></strong></p>
+**First connection** · Plug an unlocked iPhone (iOS 15+) into a Mac running macOS 15+ with Xcode. Run the installer on the Mac.
 
 **Hardened build: unattended upgrades are off, and downloaded installers are not executed.** For a first installation, review a fixed source revision, build it locally and package `iPhoneUse.app` with `scripts/make-app.sh`, then run the command below. An existing verifier can install an [independently trusted signed offline bundle](docs/security/signed-releases.md). A checksum from the download site is not publisher authentication. Remote access is off until [explicit HTTPS configuration](docs/security/remote-access.md).
 
 ```bash
 bash install.sh ./iPhoneUse.app --no-setup
 ```
+
+Run `iphone-use status` to check the connection. For a visible test, `iphone-use try` opens Settings, reads the screen and returns to Home.
 
 https://github.com/user-attachments/assets/ee298774-bf3e-4fd0-9a08-481b20904f61
 
@@ -59,11 +60,6 @@ Want to support ongoing maintenance? Email us to discuss a one-time or recurring
 
 Community bug reports and feature requests remain welcome on GitHub. Please keep credentials and private account data out of inquiries.
 
-MCP calls can choose an installed local instance with `instance:"i13"` (including
-`phone_status` and input tools); `phone_instances` lists them without reconnecting.
-Omit it to keep the configured daemon. Missing instances fail without selecting a
-different phone. See [per-call instance routing](crates/mcp/README.md#selecting-an-installed-instance-per-call).
-
 ## Why iphone-use
 
 - **Any app, no API needed.** It works on Health, banking and payment apps (even the ones that black out screen capture), chat apps and your own app under test.
@@ -90,14 +86,7 @@ The agent finds an app by its name (`launch_app {"app": "Health"}`) and types lo
 
 ## How it works
 
-```text
- Claude Code / Codex / any MCP client ──MCP──┐
- scripts and other agents ─────────────HTTP──┤
-                                             ▼
-                          iphone-use daemon on your Mac ──USB or Wi-Fi──▶ XCTest runner on the iPhone
-                                             ▲
- you, in a browser or the iOS app ───────────┘
-```
+![An agent controls an iPhone through the Mac](assets/connection.svg)
 
 One daemon per phone runs on the Mac. It reads the screen as an accessibility tree (text, not pixels), sends taps and typing through a small XCTest runner it installs on the phone, and checks that the screen has settled before it answers. Agents and people go through the same daemon, and one of them holds the phone at a time.
 
@@ -157,14 +146,19 @@ In Claude Code:
 The same daemon that serves agents lets you drive the phone yourself:
 
 - **From a browser.** The live screen arrives as H.264 encoded on the phone: native resolution at about 50 fps on the LAN, and a lighter mode for slow links. Click to tap, drag to swipe, hold to long-press, scroll with the wheel or trackpad. Type straight into the phone with your input method, and ⌘V pastes. The Controls panel lists the screen's elements so you can tap by label, and the Flow panel records what you do as a replayable flow. The page follows your browser's language (English or Chinese), with a switch in the sidebar.
-- **From another iPhone.** The native iOS app (minimum deployment target iOS 15) pairs by scanning a QR code on the Mac's page, with no address or password to type. It plays the screen with the hardware decoder and switches between your phones. Install it with `iphone-use setup-app`, which signs it with your own team; with a paid team the app also controls its own phone with no Mac ([details](docs/guide.md#install-the-app)).
+- **From another iPhone.** Download [Phone Use Remote from the App Store](https://apps.apple.com/app/id6818495822) and scan the QR code on your Mac’s iphone-use page. You can watch the live screen, tap, swipe, and type on the connected iPhone, or try the built-in demo before pairing. For the self-signed build, use `iphone-use setup-app`. With a paid developer team, that build can also control its own phone without a Mac ([setup guide](docs/guide.md#install-the-app)).
 - **Screens hidden from capture.** Banking and payment apps black out screen capture; there you see a live wireframe of the screen's elements instead of a blank picture, and you can still tap through it.
-- **From anywhere.** Reach the Mac through an authenticated HTTPS reverse proxy or a VPN such as Tailscale, and control the phone from outside your network ([security notes](docs/guide.md#security)).
+- **From any network.** `iphone-use remote tailscale on` puts the phone on your tailnet as its own device (no Tailscale app needed on the Mac), and `iphone-use remote cloudflare on` opens a Cloudflare Tunnel; then browse to the address it prints, scan `iphone-use remote pair` with the app, or point agents at it, over cellular or any Wi-Fi ([details](docs/guide.md#control-from-anywhere-tailscale--cloudflare-tunnel)).
 - **No collisions.** A phone has one owner at a time. While you are in control, an agent waits or is told who holds the phone, and the reverse is true too.
 
 Nothing on the Mac moves while you do it: no window takes focus and the cursor stays put.
 
 ## Use it from an agent
+
+MCP calls can choose an installed local instance with `instance:"i13"` (including
+`phone_status` and input tools); `phone_instances` lists them without reconnecting.
+Omit it to keep the configured daemon. Missing instances fail without selecting a
+different phone. See [per-call instance routing](crates/mcp/README.md#selecting-an-installed-instance-per-call).
 
 To save a screenshot on the phone for use in another app, call
 `phone_shortcut {"name":"save_screenshot"}`. It requests an iOS system capture
@@ -237,9 +231,11 @@ curl -s -H "$AUTH" -H "$CTL" -X POST "$HOST/agent/input?return=delta" \
   -d '{"type":"tap","element":7,"snapshot":"…"}'            # tap, then what changed (~2 s)
 ```
 
-For app developers and testers the same tools also read the phone's logs and crash reports, record the screen to MP4, install a build (`.ipa`, `.app` or an https link), set a simulated location, and keep per-app notes that agents read when they enter the app. `IPHONE_USE_MCP_TOOLS=readonly` exposes only the tools that read, and `iphone-use-mcp --listen 127.0.0.1:PORT` serves MCP over HTTP. A loopback listener is reachable only from the same Mac; for a client on another machine, put it behind an authenticated tunnel, or listen on another address with `IPHONE_USE_MCP_TOKEN` set (it is required off loopback).
+For app developers and testers the same tools also read the phone's logs and crash reports, record the screen to MP4, install a build (`.ipa`, `.app` or an https link), set a simulated location, and keep per-app notes that agents read when they enter the app. `IPHONE_USE_MCP_TOOLS=core` hides those developer tools, `readonly` exposes only the tools that read, and `iphone-use-mcp --listen 127.0.0.1:PORT` serves MCP over HTTP. A loopback listener is reachable only from the same Mac; for a client on another machine, put it behind an authenticated tunnel, or listen on another address with `IPHONE_USE_MCP_TOKEN` set (it is required off loopback).
 
 No phone at hand? While you develop, drive an iOS Simulator the same way (preview, needs Xcode): `iphone-use simulator start "iPhone 16 Pro"` builds and starts everything, then point the agent at it with `claude mcp add iphone-sim -e IPHONE_USE_INSTANCE=sim -- iphone-use-mcp`. See [Simulators](docs/guide.md#simulators-preview).
+
+For duplicate accessible target labels, `phone_elements` includes `normalized_bounds` in full structured results and `bounds=[x,y,w,h]` in compact text. These are calculated from the returned row rect and screen dimensions. Keep using the original element index and snapshot; bounds distinguish targets without guessing pixels.
 
 See the [MCP tools](crates/mcp/README.md) and the [Agent API reference](docs/agent-api.html).
 
@@ -247,6 +243,7 @@ See the [MCP tools](crates/mcp/README.md) and the [Agent API reference](docs/age
 
 - **Secrets stay with you.** For logins, passcodes and Face ID the agent stops and asks you to finish on the phone. It never asks for the password or the code.
 - **Limits the agent cannot talk its way past.** The daemon refuses apps you block (`IPHONE_USE_BLOCKED_APPS`, for example `Wallet, Passwords`) and caps the actions per task (`IPHONE_USE_MAX_ACTIONS`), whatever the agent's prompt says ([details](docs/agent-reference.md#owner-limits-and-the-activity-feed)).
+- **Optional checkout tap protection.** Start the daemon with `IPHONE_USE_CHECKOUT_TAP_GUARD=1` to check a fresh accessibility tree before every raw agent coordinate tap. Visible purchase controls or currency plus subscription-period cues block the tap; an incomplete or failed read also blocks it. Use a snapshot-bound element for Close. Only after the user explicitly authorizes the actual coordinate action, pass `confirm_checkout:true` to `phone_tap`, a tap in `phone_run_steps`, or the Agent API. This label-based safeguard cannot recognize every payment screen and does not cover manual viewer controls or other gesture types. Restart the daemon after changing the setting.
 - **You see what it does.** The web page shows each action over the live screen in plain words, for example `Tapped “Wi-Fi”`. Typed text is never kept, only its length.
 - **Local by default.** The daemon listens on `127.0.0.1:44321` behind a password, and the runner on the phone accepts only requests signed with a per-launch token. The iOS 15/16 LAN path is unencrypted ([security](docs/guide.md#security)).
 - **No telemetry.** This build sends no usage data ([telemetry](docs/telemetry.md) · [privacy policy](docs/privacy.md)).
@@ -346,3 +343,9 @@ checks and subtree reads require an updated runner. See the
 Activity history never stores click geometry, input identifiers or keypad keys.
 Green feedback uses only the latest nonsensitive named target, bound to the live
 owner/privacy scope, erased after 1.5 seconds and excluded from history.
+
+## 修订记录
+
+| 修订时间 | 修订摘要 |
+| --- | --- |
+| 2026-12-28 16:46:41 +0800 | 合入 v0.39.1 正式版文档；保留本地安全加固、无线重连及安装迁移约束，实际验收见本轮升级记录。 |

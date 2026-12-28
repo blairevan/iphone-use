@@ -32,6 +32,78 @@ fail_test() {
     exit 1
 }
 
+# Check archive integrity even when the caller runs verification in a conditional.
+# These sidecars are fixtures, never a replacement for the signed release trust root.
+(
+    set +o pipefail # install.sh runs under set -eu
+    eval "$(sed -n '/^verify_release_digest() {$/,/^}$/p; /^download_verified_release_app() {$/,/^}$/p; /^download_verified_release_runner() {$/,/^}$/p' "$INSTALLER")"
+    die() { echo "$*" >&2; exit 1; }
+    shasum() {
+        /usr/bin/shasum "$@" || exit 1
+        [ "$mode" != failed ]
+    }
+    archive="$TMP_ROOT/archive.zip"
+    checksum="$archive.sha256"
+    for mode in good uppercase failed duplicate mismatch empty malformed; do
+        printf '%s\n' fixture > "$archive"
+        /usr/bin/shasum -a 256 "$archive" > "$checksum"
+        case "$mode" in
+            uppercase) tr 'a-f' 'A-F' < "$checksum" > "$checksum.new"; mv "$checksum.new" "$checksum" ;;
+            duplicate) /usr/bin/shasum -a 256 "$archive" >> "$checksum" ;;
+            mismatch) printf '%s\n' changed >> "$archive" ;;
+            empty) : > "$checksum" ;;
+            malformed) printf '%s\n' invalid > "$checksum" ;;
+        esac
+        if ( verify_release_digest "$archive" "$checksum" v1.2.3 ) 2>"$TMP_ROOT/reason"; then
+            case "$mode" in good|uppercase) ;; *) fail_test "archive verifier accepted $mode" ;; esac
+        else
+            case "$mode" in good|uppercase) fail_test "archive verifier failed $mode" ;; esac
+            grep -q SHA-256 "$TMP_ROOT/reason" || fail_test "missing SHA-256 error for $mode"
+        fi
+    done
+    curl() { touch "$TMP_ROOT/downloaded"; exit 99; }
+    for download in download_verified_release_app download_verified_release_runner; do
+        if ( "$download" v1.2.3 "$TMP_ROOT" ) 2>"$TMP_ROOT/reason"; then
+            fail_test "$download allowed an unsigned network installation"
+        fi
+        grep -q 'Unsigned network installation is disabled' "$TMP_ROOT/reason" \
+            || fail_test "$download lost the signed bundle requirement"
+        [ ! -f "$TMP_ROOT/downloaded" ] || fail_test "$download fetched executable material"
+    done
+)
+pass "archive digest verification fails closed and unsigned network installation stays disabled"
+
+# A sidecar for another file must never authorize extraction of the bridge.
+(
+    export HOME="$TMP_ROOT/bridge"
+    mkdir -p "$HOME/bin"
+    cat > "$HOME/bin/curl" <<'CURL'
+#!/bin/sh
+case "$4" in
+    *.sha256)
+        if [ "$MODE" = unrelated ]; then
+            /usr/bin/shasum -a 256 "$HOME/bin/curl" > "$6"
+        else
+            (cd "${6%/*}" && /usr/bin/shasum -a 256 browser-use-bridge-macos-universal.tar.gz) > "$6" || exit 1
+        fi ;;
+    *) echo fixture > "$6" ;;
+esac
+CURL
+    printf '%s\n' '#!/bin/sh' 'touch "$HOME/reached-tar"' 'exit 1' > "$HOME/bin/tar"
+    printf '%s\n' '#!/bin/sh' 'echo Darwin' > "$HOME/bin/uname"
+    chmod +x "$HOME/bin/"*
+    for mode in unrelated good; do
+        rm -f "$HOME/reached-tar"
+        MODE="$mode" PATH="$HOME/bin:/usr/bin:/bin" sh "$ROOT/scripts/install-browser-bridge.sh" > "$HOME/log" 2>&1 && fail_test "bridge ran beyond tar"
+        if [ "$mode" = good ]; then
+            [ -f "$HOME/reached-tar" ] || fail_test "bridge rejected valid digest"
+        else
+            [ ! -f "$HOME/reached-tar" ] || fail_test "bridge accepted an unrelated digest"
+        fi
+    done
+)
+pass "bridge checks its own archive before tar"
+
 new_home() {
     local name="$1"
     TEST_ROOT="$TMP_ROOT/$name"

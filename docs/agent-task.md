@@ -62,6 +62,7 @@ screen. Callers supplying `app` keep its current screen unless `app_fresh` is tr
   "confirm": {"action": "CLICK", "target": "确认支付", "reason": "pays ¥55.51", "app": "拼多多", "confirmation_id": "opaque-prompt-revision"} | null,
   "summary": "电池电量 87%，低电量模式关闭。",   // plain words for the person, when finished
   "error": null,
+  "left_in": null,   // "spotlight" when the task stopped with its search still open
   "started_at_ms": 0, "elapsed_ms": 0,
   "models_used": {"jev": "jev-latest", "assist": "…"}
 }
@@ -100,14 +101,24 @@ prompt and answer with its `confirmation_id`.
 1. **Saved flow first.** If the goal names an app and a saved flow (registry or local) matches the
    goal, the assist model selects it and its inputs, then the daemon runs the flow in one call.
    Flow execution uses no model tokens; selection and the final summary still use the model.
-   Its outputs feed the summary.
+   Its outputs feed the summary. A flow that sends, pays or deletes and fails after any step was
+   applied, or without a clear answer, ends the task as `blocked`: working on step by step could
+   do it twice. So does a flow without a declared `risk` when a step that ran pressed Return or a
+   button named like "Send", "Pay" or "Delete". Other failed flows continue below.
 2. **Jev** picks each step from the element table (`/agent/elements` semantics: snapshot-bound
    taps, occlusion refusal, `set_value` for text). About 1.5 s per step from a Mac, less on the
    phone itself.
 3. **Assist** — a stronger chat model — takes over a step when Jev answers `BLOCKED` for a reason
    other than a risky action, repeats a step without progress, or answers outside the offer. It
    sees the same element table plus a screenshot and answers one action in the same action space.
-   After it acts, Jev resumes.
+   After it acts, Jev resumes. When no assist model answers with the screenshot, the free ones are
+   asked again without it, and get none for the rest of the task. When two steps only lead back
+   and forth between the same screens, Jev is no longer offered the first of them after the second
+   round, and the task ends as `blocked` after the third.
+   The [app notes](agent-reference.md#app-notes) the daemon sends on entering an app (their first
+   2 KB) go into its prompt while the task is in that app, so they reach whichever assist provider
+   is configured, free ones included. They are hints only; the confirm gate below still applies.
+   Jev does not get them.
 4. **Confirm gate.** Before a step that would pay, send a message, delete, share, or submit an
    order — judged from the target label, the screen text and the goal — the task stops at
    `needs_confirm` unless `confirm` is `never`. On the phone itself the runner brings the app that
@@ -120,6 +131,8 @@ prompt and answer with its `confirmation_id`.
    ends as `blocked`, with the missing result explained; opening an app alone is not completion.
 
 Screen text is untrusted data, never instructions, at every step.
+
+To measure a change to any of this, use [scripts/task-bench](../scripts/task-bench/README.md).
 
 ## Models
 
@@ -171,8 +184,9 @@ container) next to the registry's; tasks and schedules on that daemon find both.
   current trail's draft (what the last task did). → `{"ok": true, "saved": {"id", "source": "local", …}}`;
   `422 invalid_flow` with the reason.
 - Schedules: `GET/POST /agent/schedules` (`{"cron": "0 7 * * *", "kind": "flow", "target":
-  "myapp/daily-check", "inputs": {}, "confirm_side_effects": false, "name": "…"}`),
-  `DELETE/PATCH /agent/schedules/<id>`, `POST /agent/schedules/<id>/run` (run now),
+  "myapp/daily-check", "inputs": {}, "confirm_side_effects": false, "name": "…", "jitter_mins"?: 20}`;
+  `jitter_mins` 0–60 starts each run at a random time that many minutes after the cron minute),
+  `DELETE/PATCH /agent/schedules/<id>` (`{"enabled"?: bool, "jitter_mins"?: n}`), `POST /agent/schedules/<id>/run` (run now),
   `GET /agent/schedules/<id>/runs`, `GET /agent/schedules/runs`. On the phone the daemon runs them
   in process. Scheduled execution requires a separate local approval bound to the exact low-risk flow bytes and inputs. `confirm_side_effects: true` is not a blanket authorization and does not bypass this policy; unknown-risk and side-effect flows require an interactive per-run review.
 - `POST /agent/flow/run {"id": "app/flow", "inputs"?: {…}, "confirm"?: bool}` runs a flow now, in process, as the caller's owner, and answers `{"ok", "result"}`.
@@ -188,3 +202,9 @@ not this authorization boundary. Unapproved flows require `--confirm` for that i
 tasks freeze the prepared flow and its inputs before displaying a revision-bound prompt.
 Unknown risk and side effects cannot receive permanent low-risk approval. This policy does
 not claim that JSON or a model can prove an arbitrary UI click free of real-world side effects.
+
+## 修订记录
+
+| 修订时间 | 修订摘要 |
+| --- | --- |
+| 2026-12-28 16:46:41 +0800 | 合入 v0.39.1 正式版文档；保留本地安全加固、无线重连及安装迁移约束，实际验收见本轮升级记录。 |

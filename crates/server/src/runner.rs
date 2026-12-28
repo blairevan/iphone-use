@@ -17,6 +17,9 @@ use crate::timing::SendTimed as _;
 use anyhow::{anyhow, Context, Result};
 use std::time::Duration;
 
+/// One finger's straight travel, runner points: `(from, to)`.
+pub type FingerStroke = ((f64, f64), (f64, f64));
+
 fn bounded_move_duration_ms(duration_ms: u64) -> u64 {
     duration_ms.clamp(80, 2_000)
 }
@@ -49,6 +52,15 @@ pub fn status_busy_ms(status: &serde_json::Value) -> Option<u64> {
         return None;
     }
     Some(value.get("busyMs").and_then(serde_json::Value::as_u64).unwrap_or(0))
+}
+
+/// What [`RunnerClient::reach`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunnerReach {
+    /// `/status` answered; `busy_ms` as in [`status_busy_ms`].
+    Answered { busy_ms: Option<u64> },
+    /// `/status` got no HTTP answer at all.
+    Silent,
 }
 
 /// Busy, but not for so long that the request it is on must be stuck: the
@@ -123,6 +135,15 @@ pub struct RunnerClient {
     /// ~180 ms on a real phone — more than a third of a tap. A short TTL keeps
     /// a burst of gestures on one read and still notices a rotation.
     window: Option<((f64, f64), std::time::Instant)>,
+    /// The runner's own `GET /window/size` answer and when it was read: the
+    /// screen as the UI is oriented, the same size the runner checks touch
+    /// points against. A tree's Application frame may seed [`Self::window`]
+    /// only when it matches this (#520: on iOS 15 a landscape app's root
+    /// frame reads 375×812 while the oriented screen is 812×375).
+    window_read: Option<((f64, f64), std::time::Instant)>,
+    /// The last tree's Application frame, for reads that describe that tree
+    /// ([`Self::screen_size_for_read`]); never used to map a gesture.
+    tree_frame: Option<(f64, f64)>,
     /// When anything was last POSTed to runner (every gesture, key, value write,
     /// launch — and harmless lookups too: over-counting only skips a cache).
     posted_at: Option<std::time::Instant>,
@@ -164,6 +185,8 @@ pub struct RunnerClient {
     /// What the read path has learned about tree sizes; decides when a read
     /// needs the size probe (see [`ProbeMemory::should_probe`]).
     probe: ProbeMemory,
+    /// After a source deadline, avoid another full read on this device (#463).
+    pub(crate) slow_source_until: Option<std::time::Instant>,
     /// `IPHONE_USE_SOURCE_VISIBLE=1`: read trees with `isVisible` again
     /// (size-probed). Off by default: every read skips it.
     full_visibility: bool,
@@ -397,6 +420,8 @@ impl RunnerClient {
             auth: std::sync::Arc::new(crate::runner_token::TokenSource::instance()),
             session: None,
             window: None,
+            window_read: None,
+            tree_frame: None,
             posted_at: None,
             no_alert_at: None,
             device_settle: None,
@@ -415,6 +440,7 @@ impl RunnerClient {
             activity_rebound_rect: None,
             lite_source: false,
             probe: ProbeMemory::default(),
+            slow_source_until: None,
             full_visibility: full_visibility_requested(),
             settled_frame: None,
             settled_frame_generation: 0,
@@ -521,6 +547,10 @@ impl RunnerClient {
     /// recoverable by unlocking) from a genuinely wedged one.
     pub async fn locked(&mut self) -> Result<bool> {
         let sid = self.ensure_session().await?.to_string();
+        self.locked_in_session(&sid).await
+    }
+
+    async fn locked_in_session(&self, sid: &str) -> Result<bool> {
         let body = self
             .http
             .get(format!("{}/session/{}/wda/locked", self.base, sid))
@@ -662,6 +692,31 @@ impl RunnerClient {
             .flatten()
     }
 
+    /// Whether anything answers at the runner's address, asked after a read got
+    /// nothing back. `/status` is answered off the main thread, so a runner
+    /// stuck on a heavy tree still answers it: silence means the connection
+    /// (or the runner) is gone, not that the page is slow.
+    pub async fn reach(&self) -> RunnerReach {
+        let reply = self
+            .http
+            .get(format!("{}/status", self.base))
+            .send_signed(&self.auth);
+        match tokio::time::timeout(Duration::from_secs(3), reply).await {
+            // Any HTTP reply, an error status included, came over the link.
+            Ok(Ok(reply)) => {
+                let body = tokio::time::timeout(Duration::from_secs(1), reply.json()).await;
+                RunnerReach::Answered {
+                    busy_ms: body
+                        .ok()
+                        .and_then(std::result::Result::ok)
+                        .as_ref()
+                        .and_then(status_busy_ms),
+                }
+            }
+            Ok(Err(_)) | Err(_) => RunnerReach::Silent,
+        }
+    }
+
     /// The rest of [`Self::probe_health`] once `/status` answered.
     async fn probe_reachable_health(&mut self) -> RunnerHealth {
         // Reachability is settled here; everything below only decides
@@ -711,18 +766,19 @@ impl RunnerClient {
                 }
             }
         };
-        let locked = self.locked().await.ok();
-        let active_apps_actionable = match self
-            .http
-            .get(format!("{}/session/{}/wda/apps/list", self.base, sid))
-            .send_signed(&self.auth)
-            .await
-        {
-            Ok(response) => ensure_runner_success(response, "GET /wda/apps/list")
-                .await
-                .is_ok(),
-            Err(_) => false,
+        // After the unattached lock gate and session creation, both GETs
+        // are independent. Overlap their network round trips while keeping
+        // the exclusive RunnerClient borrow and requiring both verdicts.
+        let apps = async {
+            let reply = self.http
+                .get(format!("{}/session/{}/wda/apps/list", self.base, sid))
+                .send_signed(&self.auth)
+                .await?;
+            ensure_runner_success(reply, "GET /wda/apps/list").await
         };
+        let (lock, apps) = tokio::join!(self.locked_in_session(&sid), apps);
+        let locked = lock.ok();
+        let active_apps_actionable = apps.is_ok();
         // A live testmanagerd connection is necessary but not sufficient:
         // runner can still answer apps/list while the iPhone is locked. Treat an
         // unreadable or positive lock state as non-actionable so callers never
@@ -768,6 +824,7 @@ impl RunnerClient {
                 .context("POST /session body")?;
             self.session = Some(parse_session_id(&text)?);
             self.window = None;
+            self.window_read = None;
             self.no_alert_at = None;
             self.pending_input.clear();
             self.input_continuation = serde_json::from_str::<serde_json::Value>(&text).ok()
@@ -872,13 +929,17 @@ impl RunnerClient {
         let Ok(response) = self.http.get(url).send_signed(&self.auth).await else {
             return false;
         };
-        let Ok(response) = response.error_for_status() else {
+        let status = response.status();
+        let Ok(body) = response.text().await else {
             return false;
         };
-        match response.text().await {
-            Ok(body) => parse_runner_value(&body, "GET /source (minimal)").is_ok(),
-            Err(_) => false,
+        if !status.is_success() {
+            // A foreground refusal is the runner reading and answering: the
+            // read path works, the screen is just ambiguous (#447).
+            return RunnerHttpError::from_body("GET /source (minimal)", status, &body)
+                .foreground_unproven();
         }
+        parse_runner_value(&body, "GET /source (minimal)").is_ok()
     }
 
     /// [`Self::source`] with runner's `excluded_attributes` (comma-separated
@@ -901,9 +962,12 @@ impl RunnerClient {
             .get(url)
             .send_signed(&self.auth)
             .await
-            .context("GET /source")?
-            .error_for_status()
-            .context("/source status")?;
+            .context("GET /source")?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(RunnerHttpError::from_body("GET /source", status, &body).into());
+        }
         // The native runner checks for a system alert in the same pass
         // (`X-IPU-Alert`), so the alert probe after this read costs nothing.
         let alert = response
@@ -1024,9 +1088,18 @@ impl RunnerClient {
 
     /// Live matches with producer coverage. A one-item prefix is not a unique target.
     pub async fn find_element_matches(&mut self, using: &str, value: &str) -> Result<ElementMatches> {
+        self.element_matches("elements".into(), using, value).await
+    }
+
+    /// The same below one already resolved element, whose subtree is read afresh.
+    pub async fn find_element_matches_within(&mut self, container: &str, using: &str, value: &str) -> Result<ElementMatches> {
+        self.element_matches(format!("element/{container}/elements"), using, value).await
+    }
+
+    async fn element_matches(&mut self, path: String, using: &str, value: &str) -> Result<ElementMatches> {
         let sid = self.ensure_session().await?.to_string();
         let response = self
-            .post_req(format!("{}/session/{}/elements", self.base, sid))
+            .post_req(format!("{}/session/{}/{path}", self.base, sid))
             .json(&serde_json::json!({ "using": using, "value": value }))
             .send_signed(&self.auth)
             .await
@@ -1549,6 +1622,49 @@ impl RunnerClient {
         Ok(())
     }
 
+    /// Several fingers that go down together, each travel a straight line over
+    /// the same `duration_ms`, rest, and lift together: one synthesized
+    /// gesture (a pinch is two strokes). Coordinates are runner points. The
+    /// short rest before lifting keeps a scroll view from carrying zoom or pan
+    /// momentum past the end of the gesture.
+    pub async fn move_fingers(
+        &mut self,
+        strokes: &[FingerStroke],
+        duration_ms: u64,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            (2..=5).contains(&strokes.len()),
+            "a multi-finger move needs 2–5 strokes"
+        );
+        let actions: Vec<_> = strokes
+            .iter()
+            .enumerate()
+            .map(|(i, &((x1, y1), (x2, y2)))| {
+                serde_json::json!({
+                    "type":"pointer", "id":format!("finger{}", i + 1),
+                    "parameters":{"pointerType":"touch"},
+                    "actions":[
+                        {"type":"pointerMove", "duration":0, "x":x1, "y":y1},
+                        {"type":"pointerDown", "button":0},
+                        {"type":"pause", "duration":50},
+                        {"type":"pointerMove", "duration":bounded_move_duration_ms(duration_ms), "x":x2, "y":y2},
+                        {"type":"pause", "duration":120},
+                        {"type":"pointerUp", "button":0}
+                    ]
+                })
+            })
+            .collect();
+        let sid = self.ensure_session().await?.to_string();
+        let response = self
+            .post_req(format!("{}/session/{}/actions", self.base, sid))
+            .json(&serde_json::json!({"actions":actions}))
+            .send_signed(&self.auth)
+            .await
+            .context("POST /actions (multi-finger move)")?;
+        ensure_runner_success(response, "POST /actions (multi-finger move)").await?;
+        Ok(())
+    }
+
     /// Read the current runner, without caching across a runner replacement.
     /// Old runners accept W3C pauses but interpolate through them.
     pub async fn supports_timed_drag_path(&mut self) -> Result<bool> {
@@ -1972,15 +2088,24 @@ impl RunnerClient {
     }
 
     /// Authoritative cached runner dimensions, without a network request.
+    /// The best screen size known without a round trip, for reads and
+    /// records that describe a tree: the confirmed cache, else a fresh runner
+    /// answer, else the last tree's Application frame. Never used to map a
+    /// gesture ([`Self::window_size`] does that).
     pub fn cached_window_size(&self) -> Option<(f64, f64)> {
-        self.window.filter(|(_, at)| at.elapsed() < WINDOW_SIZE_TTL).map(|(size, _)| size)
+        let fresh = |read: &((f64, f64), std::time::Instant)| read.1.elapsed() < WINDOW_SIZE_TTL;
+        self.window
+            .filter(fresh)
+            .or(self.window_read.filter(fresh))
+            .map(|(size, _)| size)
+            .or(self.tree_frame)
     }
 
     /// Window size in runner points for mapping normalized coordinates.
     pub async fn window_size(&mut self) -> Result<(f64, f64)> {
-        // Every tree read refreshes this from the Application frame (see
-        // `elements`), so the TTL only matters between reads; a rotation shows
-        // up in the next read. Measured on real sessions: the 3 s TTL re-read
+        // A tree read keeps this only when its Application frame matches the
+        // runner's own answer (see `rows_from_tree`); a rotation or a frame
+        // that disagrees (#520) clears it, so the next gesture asks again. Measured on real sessions: the 3 s TTL re-read
         // the size on almost every request (~0.24 s each, 6.8 % of runner time).
         if let Some((size, at)) = self.window {
             if at.elapsed() < WINDOW_SIZE_TTL {
@@ -1988,8 +2113,22 @@ impl RunnerClient {
             }
         }
         let size = self.read_window_size().await?;
-        self.window = Some((size, std::time::Instant::now()));
+        let read = (size, std::time::Instant::now());
+        self.window = Some(read);
+        self.window_read = Some(read);
         Ok(size)
+    }
+
+    /// The screen size to report next to a tree just read, without a
+    /// network round trip when one is known: the runner's oriented size
+    /// (cached or recently read), else the tree's own Application frame, and
+    /// only when neither exists a `GET /window/size`. Reads keep working
+    /// without opening a session; gestures use [`Self::window_size`].
+    pub async fn screen_size_for_read(&mut self) -> Result<(f64, f64)> {
+        match self.cached_window_size() {
+            Some(size) => Ok(size),
+            None => self.window_size().await,
+        }
     }
 
     async fn read_window_size(&mut self) -> Result<(f64, f64)> {
@@ -2233,6 +2372,22 @@ impl RunnerClient {
         Ok(())
     }
 
+    // A dedicated route prevents older Runners silently typing one character at a time.
+    pub(crate) async fn paste_to_target(&mut self, text: &str, token: &str) -> Result<bool> {
+        let sid = self.ensure_session().await?.to_string();
+        let response = self
+            .post_req(format!("{}/session/{}/wda/paste", self.base, sid))
+            .json(&serde_json::json!({"text":text,"inputTarget":token}))
+            .send_signed(&self.auth)
+            .await
+            .context("POST guarded /wda/paste")?;
+        let body = ensure_runner_success(response, "POST guarded /wda/paste").await?;
+        if body.get("verified").and_then(serde_json::Value::as_bool) != Some(true) {
+            anyhow::bail!("paste outcome unknown: missing field verification");
+        }
+        Ok(body["redrawn"] == true)
+    }
+
     /// Each chunk is checked on the phone immediately before dispatch. A rejection must not
     /// trigger target reselection, refocusing or fallback to ordinary keys.
     pub async fn keys_to_target(
@@ -2240,7 +2395,7 @@ impl RunnerClient {
         text: &str,
         token: &str,
         timeout: Duration,
-    ) -> Result<()> {
+    ) -> Result<Option<bool>> {
         let sid = self.ensure_session().await?.to_string();
         let response = self
             .post_req(format!("{}/session/{}/wda/keys", self.base, sid))
@@ -2249,8 +2404,9 @@ impl RunnerClient {
             .send_signed(&self.auth)
             .await
             .context("POST guarded /wda/keys")?;
-        ensure_runner_success(response, "POST guarded /wda/keys").await?;
-        Ok(())
+        let body = ensure_runner_success(response, "POST guarded /wda/keys").await?;
+        // A legacy null ACK carries no readback proof. Never synthesize true.
+        Ok(body.get("verified").and_then(serde_json::Value::as_bool))
     }
 
     /// [`Self::keys`] with its own request timeout, for one chunk of a long
@@ -2504,14 +2660,36 @@ impl RunnerClient {
             .get(url)
             .send_signed(&self.auth)
             .await
-            .context("GET /source (bounded)")?
-            .error_for_status()
-            .context("/source (bounded) status")?;
-        let body = response.text().await.context("parse /source (bounded)")?;
-        let tree = parse_runner_value(&body, "GET /source (bounded)")?;
+            .context("GET /source (bounded)")?;
+        let tree = ensure_runner_success(response, "GET /source (bounded)").await?;
         // Read without `isVisible`, like a lite read: visibility is geometric.
         self.lite_source = true;
         Ok(self.rows_from_tree(&tree, true))
+    }
+
+    /// Explicit capped source read: no visibility probe, session setup or retry.
+    pub async fn elements_capped(&mut self, bounds: core::element_read::Bounds) -> Result<Vec<ElementRow>> {
+        anyhow::ensure!((1..=16).contains(&bounds.max_depth)&&(1..=1500).contains(&bounds.max_nodes),"invalid capped source limits");
+        let query=format!("format=json&excluded_attributes=visible,accessible&max_depth={}&max_nodes={}&extension_calls=0",bounds.max_depth,bounds.max_nodes);
+        let response=self.http.get(format!("{}/source?{}",self.base,query)).send_signed(&self.auth).await?;
+        let mut tree=ensure_runner_success(response,"GET capped source").await?;
+        anyhow::ensure!(tree.is_object()&&tree.get("type").and_then(serde_json::Value::as_str).is_some(),"capped source did not return a native JSON tree");
+        tree["_ipu_tree_coverage"]="partial".into();
+        self.lite_source=true;
+        Ok(self.rows_from_tree(&tree,true))
+    }
+
+    /// Browser credential evidence preserves native ancestry: an explicit
+    /// depth disables frontier re-rooting and visibility is read natively.
+    pub async fn browser_snapshot(&mut self)->Result<ElementSnapshot> {
+        let response=self.http.get(format!("{}/source?format=json&max_depth=64&max_nodes=20000&extension_calls=0",self.base))
+            .send_signed(&self.auth).await?;
+        let coverage=SnapshotCoverage::from_headers(response.headers());
+        let mut tree=ensure_runner_success(response,"GET browser source").await?;
+        anyhow::ensure!(tree.is_object(),"browser source did not return a native tree");
+        tree["_ipu_tree_coverage"]=coverage.as_str().into();
+        self.lite_source=false;
+        Ok(ElementSnapshot {rows:self.rows_from_tree(&tree,false),coverage})
     }
 
     /// Flatten a tree read and remember it (window size, last tree).
@@ -2521,10 +2699,15 @@ impl RunnerClient {
         if lite {
             mark_rows_outside_root(tree, &mut rows);
         }
-        // The Application node's frame IS the window in points: keep the
+        // The Application node's frame is the window in points on current
+        // iOS: when it matches the runner's own oriented size, keep the
         // window-size cache fresh for free instead of a GET /window/size.
-        // Read it from the raw root (an unlabeled root is not emitted as a row).
+        // Read it from the raw root (an unlabeled root is not emitted as a
+        // row). A frame that differs — a rotation, or iOS 15 reporting a
+        // landscape app's root in portrait (#520) — clears the cache so the
+        // next gesture asks the runner, never maps against the tree's frame.
         self.window = None;
+        self.tree_frame = None;
         if tree.get("type").and_then(|t| t.as_str()) == Some("XCUIElementTypeApplication") {
             let field = |name: &str| {
                 tree.get("rect")
@@ -2535,7 +2718,10 @@ impl RunnerClient {
                 (field("x"), field("y"), field("width"), field("height"))
             {
                 if x == 0.0 && y == 0.0 && w > 0.0 && h > 0.0 {
-                    self.window = Some(((w, h), std::time::Instant::now()));
+                    self.tree_frame = Some((w, h));
+                    self.window = self.window_read.filter(|(size, at)| {
+                        *size == (w, h) && at.elapsed() < WINDOW_SIZE_TTL
+                    });
                 }
             }
         }
@@ -2761,20 +2947,27 @@ impl RunnerClient {
     fn mark_post(&mut self, url: &str) {
         let path = url.split('?').next().unwrap_or(url);
         if post_mutates_screen(path) {
-            self.pending_input.clear();
-            // A new app or the Home Screen is a screen of unknown size.
-            if path.ends_with("/wda/apps/launch")
+            let app_switched = path.ends_with("/wda/apps/launch")
                 || path.ends_with("/wda/apps/activate")
                 || path.ends_with("/wda/pressButton")
                 || path.ends_with("/wda/homescreen")
-                || path.ends_with("/url")
-            {
-                self.probe.app_switched = true;
-            }
-            self.posted_at = Some(std::time::Instant::now());
-            // Shows a screen that is about to change; free it now.
-            self.settled_frame = None;
+                || path.ends_with("/url");
+            self.mark_screen_mutation(app_switched);
         }
+    }
+
+    /// Used by both the Runner and the independent hardware key transport so
+    /// cancellation after dispatch never reports that no input was sent.
+    pub(crate) fn mark_screen_mutation(&mut self, app_switched: bool) {
+        self.pending_input.clear();
+        if app_switched {
+            self.probe.app_switched = true;
+            // A hardware shortcut can change orientation just like a runner action.
+            self.window = None;
+            self.window_read = None;
+        }
+        self.posted_at = Some(std::time::Instant::now());
+        self.settled_frame = None;
     }
 
     /// Find an element by its visible label and tap it. Tries the
@@ -2957,6 +3150,7 @@ impl RunnerClient {
     pub fn invalidate_session(&mut self) {
         self.activity_rebound_rect=None;
         self.session = None;
+        self.window_read = None;
         self.value_read = false;
         self.element_subtree = false;
         self.element_evidence = false;
@@ -2975,6 +3169,7 @@ impl RunnerClient {
     /// Drop the cached window size, returning it: the next gesture reads the
     /// size the runner checks its points against again.
     pub fn forget_window_size(&mut self) -> Option<(f64, f64)> {
+        self.window_read = None;
         self.window.take().map(|(size, _)| size)
     }
 
@@ -2983,6 +3178,14 @@ impl RunnerClient {
     /// This is a generic runner primitive. Backend selection is persisted at
     /// daemon startup and this method must not be used as a runtime mode switch.
     pub async fn lock(&mut self) -> Result<()> {
+        if matches!(
+            tokio::time::timeout(UNATTACHED_LOCK_BUDGET, self.locked_unattached()).await,
+            Ok(Ok(true))
+        ) {
+            self.last_actionable = false;
+            self.invalidate_session();
+            return Ok(());
+        }
         let sid = self.ensure_session().await?.to_string();
         let response = self
             .post_req(format!("{}/session/{}/wda/lock", self.base, sid))
@@ -2991,7 +3194,44 @@ impl RunnerClient {
             .await
             .context("POST wda/lock")?;
         ensure_runner_success(response, "POST wda/lock").await?;
-        Ok(())
+        self.last_actionable = false;
+        self.invalidate_session();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut last_probe_error: Option<String> = None;
+        let mut saw_unlocked = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let probe_budget = remaining.min(Duration::from_millis(500));
+            match tokio::time::timeout(probe_budget, self.locked_unattached()).await {
+                Ok(Ok(true)) => return Ok(()),
+                Ok(Ok(false)) => {
+                    saw_unlocked = true;
+                    last_probe_error = None;
+                }
+                Ok(Err(error)) => last_probe_error = Some(format!("{error:#}")),
+                // A final probe may have only a few milliseconds left. A
+                // deadline cut-off must not replace a real response or a
+                // full-budget failure. Still accept a late positive above.
+                Err(_) if saw_unlocked && probe_budget < Duration::from_millis(500) => break,
+                Err(_) => last_probe_error = Some("GET /wda/locked timed out".to_string()),
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(remaining.min(Duration::from_millis(150))).await;
+        }
+        match last_probe_error {
+            Some(error) => Err(anyhow!(
+                "POST wda/lock was accepted, but lock confirmation failed within 2s: {error}"
+            )),
+            None => Err(anyhow!(
+                "POST wda/lock was accepted, but the screen did not report locked within 2s"
+            )),
+        }
     }
 }
 
@@ -3366,6 +3606,22 @@ fn unsupported_element_read(operation: &str, capability: &str) -> anyhow::Error 
 #[derive(Debug, Clone, Default, serde::Serialize, PartialEq)]
 #[serde(into = "ElementRowJson")]
 pub struct ElementRow {
+    /// Internal provenance: inherited through omitted native WebView containers.
+    /// Browser-origin selection must never treat page controls as browser chrome.
+    pub web_content: bool,
+    /// Internal native bar ancestry; omitted bars still establish chrome context.
+    pub browser_chrome: bool,
+
+    /// Internal AX modal ancestry from this tree only. Node ordinals identify
+    /// Menu/MenuItem/Alert/Sheet/Popover layers even when their unlabeled
+    /// containers are omitted from the wire. Never serialized or action refs.
+    pub modal_path: Option<Vec<(usize, &'static str)>>,
+
+    /// Internal tree position: this node's ordinal and the first ordinal after
+    /// its subtree. Depth alone cannot tell a child from the child of an
+    /// omitted sibling. `None` when the row did not come from a tree.
+    pub span: Option<(usize, usize)>,
+
     /// Element type without the `XCUIElementType` prefix (e.g. `Button`).
     pub kind: String,
     /// User-facing accessibility label. When runner has no label, this falls back
@@ -3575,8 +3831,9 @@ fn non_empty_string(node: &serde_json::Value, key: &str) -> Option<String> {
 /// Element kinds an agent can act on directly. Shared between the tree
 /// flattener (row inclusion) and the `/agent/elements` `ax_stats` block
 /// (`n_interactive`), so the two can never drift apart.
-pub const INTERACTIVE_KINDS: [&str; 11] = [
+pub const INTERACTIVE_KINDS: [&str; 12] = [
     "Button",
+    "MenuItem",
     "Cell",
     "TextField",
     "SecureTextField",
@@ -3702,20 +3959,28 @@ fn flatten_tree_with(
     out: &mut Vec<ElementRow>,
     options: FlattenOptions,
 ) {
-    flatten_node(node, depth, out, options, None);
+    let mut ordinal = 0;
+    flatten_node(node, depth, out, options, None, &[], &mut ordinal, false, false);
 }
 
 /// One node of [`flatten_tree_with`]. `overlay` is the system overlay an
 /// ancestor opened (see [`ElementRow::overlay`]); it is inherited through the
 /// real tree, not inferred from the flattened rows, because the unlabeled
 /// containers that would separate an overlay from the app are not emitted.
+#[allow(clippy::too_many_arguments)] // recursive walker: the arguments are its traversal state
 fn flatten_node(
     node: &serde_json::Value,
     depth: u32,
     out: &mut Vec<ElementRow>,
     options: FlattenOptions,
     overlay: Option<&'static str>,
+    modal_path: &[(usize, &'static str)],
+    ordinal: &mut usize,
+    web_content: bool,
+    browser_chrome: bool,
 ) {
+    let node_ordinal = *ordinal;
+    *ordinal += 1;
     // The innermost overlay wins: a notification platter inside the Lock
     // Screen sheet is a `notification`.
     let overlay = node
@@ -3729,6 +3994,14 @@ fn flatten_node(
         .unwrap_or("")
         .trim_start_matches("XCUIElementType")
         .to_string();
+    let web_content=web_content||kind=="WebView";
+    let browser_chrome=browser_chrome||matches!(kind.as_str(),"NavigationBar"|"Toolbar");
+    let modal_kind = match kind.as_str() {
+        "Menu" => Some("Menu"), "MenuItem" => Some("MenuItem"),
+        "Alert" => Some("Alert"), "Sheet" => Some("Sheet"), "Popover" => Some("Popover"), _ => None,
+    };
+    let mut layers = modal_path.to_vec();
+    if let Some(kind) = modal_kind { layers.push((node_ordinal,kind)); }
     let mut label = node
         .get("label")
         .and_then(|l| l.as_str())
@@ -3749,7 +4022,9 @@ fn flatten_node(
             label = only;
         }
     }
+    let mut emitted = None;
     if !label.is_empty() || INTERACTIVE_KINDS.contains(&kind.as_str()) {
+        emitted = Some(out.len());
         let r = node.get("rect").cloned().unwrap_or_default();
         let g = |k: &str| r.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
         // Current value/state (issue #20). runner reports `value` as a string
@@ -3808,6 +4083,10 @@ fn flatten_node(
         let traits = (options.raw_traits && !traits.is_empty()).then_some(traits);
         let value_truncated = (kind != "SecureTextField").then(||runner_bool(node,"value_truncated").filter(|flag|*flag)).flatten();
         out.push(ElementRow {
+            modal_path: Some(layers.clone()),
+            span: None,
+            web_content,
+            browser_chrome,
             kind,
             label,
             identifier: accessibility_identifier(node),
@@ -3831,8 +4110,11 @@ fn flatten_node(
     }
     if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
         for c in children {
-            flatten_node(c, depth + 1, out, options, overlay);
+            flatten_node(c, depth + 1, out, options, overlay, &layers, ordinal, web_content, browser_chrome);
         }
+    }
+    if let Some(row) = emitted {
+        out[row].span = Some((node_ordinal, *ordinal));
     }
 }
 
@@ -4057,6 +4339,14 @@ impl RunnerHttpError {
                 .is_some_and(|m| m.trim_end().ends_with("nothing was sent"))
     }
 
+    /// The runner's 409 `foreground_unproven` refusal: it answered, but could
+    /// not prove which app is in front, so it returned no tree. That is a
+    /// verdict about the screen, not a broken runner (#447, #481).
+    pub fn foreground_unproven(&self) -> bool {
+        self.status == reqwest::StatusCode::CONFLICT
+            && self.code.as_deref() == Some("foreground_unproven")
+    }
+
     /// `runner_error` for a response body.
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
@@ -4205,13 +4495,52 @@ fn only_springboard_or_spotlight(bundles: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_provenance_survives_omitted_containers_and_stays_internal() {
+        let control=serde_json::json!({"type":"XCUIElementTypeButton","label":"URL","value":"example.com",
+            "rect":{"x":20,"y":40,"width":350,"height":44}});
+        let tree=serde_json::json!({"type":"XCUIElementTypeApplication","label":"Safari",
+            "rect":{"x":0,"y":0,"width":390,"height":844},"children":[
+            {"type":"XCUIElementTypeWebView","children":[{"type":"XCUIElementTypeToolbar","children":[control.clone()]}]},
+            {"type":"XCUIElementTypeToolbar","children":[control]}]});
+        let mut rows=Vec::new();flatten_tree(&tree,0,&mut rows);
+        let controls:Vec<_>=rows.iter().filter(|row|row.label=="URL").collect();
+        assert_eq!(controls.len(),2);
+        assert!(controls[0].web_content&&controls[0].browser_chrome);
+        assert!(!controls[1].web_content&&controls[1].browser_chrome);
+        assert_eq!(crate::login_web::location(&rows).unwrap().host(),"example.com");
+        let wire=serde_json::to_string(&rows).unwrap();
+        assert!(!wire.contains("web_content")&&!wire.contains("browser_chrome"));
+    }
+
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
     #[test]
+    fn unlabeled_native_menu_items_preserve_unserialized_modal_context() {
+        let tree=serde_json::json!({"type":"XCUIElementTypeApplication","label":"Editor","children":[
+            {"type":"XCUIElementTypeButton","label":"Page","children":[]},
+            {"type":"XCUIElementTypeMenu","children":[
+                {"type":"XCUIElementTypeMenuItem","rect":{"x":20,"y":220,"width":80,"height":40},"children":[]}]},
+            {"type":"XCUIElementTypeSheet","children":[{"type":"XCUIElementTypeButton","label":"Modal","children":[]}]}]});
+        let mut rows=Vec::new();flatten_tree(&tree,0,&mut rows);
+        assert_eq!(rows.len(),4,"unlabeled modal containers stay off the wire");
+        assert_eq!(rows[2].kind,"MenuItem");assert!(rows[2].label.is_empty());
+        assert!(INTERACTIVE_KINDS.contains(&"MenuItem"));
+        let menu=rows[2].modal_path.as_ref().unwrap();
+        assert_eq!(menu.iter().map(|(_,kind)|*kind).collect::<Vec<_>>(),vec!["Menu","MenuItem"]);
+        assert!(rows[1].modal_path.as_ref().unwrap().is_empty());
+        assert!(!menu.starts_with(rows[3].modal_path.as_ref().unwrap()));
+        let wire=serde_json::to_value(&rows).unwrap();
+        let mut without_context=rows.clone();for row in &mut without_context {row.modal_path=None;}
+        assert_eq!(wire,serde_json::to_value(without_context).unwrap(),"context must not change tokens or client row fields");
+    }
+
+    #[test]
     fn unlabeled_app_root_still_supplies_cached_viewport() {
         let mut client=RunnerClient::new("http://127.0.0.1:9").unwrap();
+        client.window_read=Some(((440.0,956.0),std::time::Instant::now()));
         let rows=client.rows_from_tree(&serde_json::json!({"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":440,"height":956},"children":[{"type":"XCUIElementTypeButton","label":"Done"}]}), false);
         assert!(!rows.iter().any(|row|row.kind=="Application"));
         assert_eq!(client.cached_window_size(),Some((440.0,956.0)));
@@ -4884,11 +5213,80 @@ mod tests {
         let mut client = RunnerClient::new(base).unwrap();
         client.full_visibility = true; // these cases test the size probe
         client.session = Some("SESSION".to_string());
+        // The runner already said 440×956; a tree that agrees keeps it.
+        client.window_read = Some(((440.0, 956.0), std::time::Instant::now()));
         block(async {
             client.elements().await.unwrap();
             assert_eq!(client.window_size().await.unwrap(), (440.0, 956.0));
         });
         server.join().unwrap();
+    }
+
+    /// #520: iOS 15 reports a landscape app's Application frame in portrait
+    /// (375×812) while the runner's oriented screen is 812×375. The tree
+    /// frame must not become the size normalized taps are mapped against.
+    #[test]
+    fn a_tree_frame_that_disagrees_with_the_runner_is_not_the_window_size() {
+        let (base, server) = mock_runner(4, |request| {
+            if request.contains("/window/size") {
+                return r#"{"value":{"width":812,"height":375}}"#.to_string();
+            }
+            assert!(request.contains("/source"), "unexpected: {request}");
+            r#"{"value":{"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":375,"height":812},"children":[]}}"#.to_string()
+        });
+        let mut client = RunnerClient::new(base).unwrap();
+        client.full_visibility = true;
+        client.session = Some("SESSION".to_string());
+        block(async {
+            assert_eq!(client.window_size().await.unwrap(), (812.0, 375.0));
+            client.elements().await.unwrap();
+            assert!(client.window.is_none(), "portrait tree frame must not seed the gesture size");
+            assert_eq!(client.cached_window_size(), Some((812.0, 375.0)), "reads prefer the runner's answer");
+            // Asks the runner again (the 4th request) and maps in landscape.
+            let (sw, sh) = client.window_size().await.unwrap();
+            assert_eq!((sw, sh), (812.0, 375.0));
+            assert_eq!((0.72 * sw, 0.88 * sh), (0.72 * 812.0, 330.0));
+        });
+        server.join().unwrap();
+    }
+
+    /// Without any runner answer yet, a tree frame is not trusted either.
+    #[test]
+    fn a_tree_frame_alone_does_not_seed_the_window_size() {
+        let mut client = RunnerClient::new("http://127.0.0.1:9").unwrap();
+        client.rows_from_tree(&serde_json::json!({"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":375,"height":812},"children":[]}), false);
+        assert!(client.window.is_none());
+        // Reads (bounded elements, activity records) still get the tree's frame.
+        assert_eq!(client.cached_window_size(), Some((375.0, 812.0)));
+    }
+
+    /// Reads report a size without a round trip: the runner's oriented answer
+    /// when one is fresh, else the tree's own frame (no session needed).
+    #[test]
+    fn a_read_reports_the_runner_size_first_and_the_tree_frame_otherwise() {
+        let mut client = RunnerClient::new("http://127.0.0.1:9").unwrap();
+        let portrait = serde_json::json!({"type":"XCUIElementTypeApplication","rect":{"x":0,"y":0,"width":375,"height":812},"children":[]});
+        client.rows_from_tree(&portrait, false);
+        assert_eq!(block(client.screen_size_for_read()).unwrap(), (375.0, 812.0));
+        client.window_read = Some(((812.0, 375.0), std::time::Instant::now()));
+        client.rows_from_tree(&portrait, false);
+        assert_eq!(block(client.screen_size_for_read()).unwrap(), (812.0, 375.0));
+    }
+
+    /// Launching or switching apps may change orientation: forget the size.
+    #[test]
+    fn an_app_switch_forgets_the_window_size() {
+        let mut client = RunnerClient::new("http://127.0.0.1:9").unwrap();
+        let read = ((375.0, 812.0), std::time::Instant::now());
+        client.window = Some(read);
+        client.window_read = Some(read);
+        client.mark_post("http://127.0.0.1:9/session/S/wda/apps/launch");
+        assert!(client.window.is_none());
+        assert!(client.window_read.is_none());
+        client.window = Some(read);
+        client.window_read = Some(read);
+        client.mark_post("http://127.0.0.1:9/session/S/actions");
+        assert_eq!(client.window.map(|(size, _)| size), Some((375.0, 812.0)), "a tap keeps it");
     }
 
     fn tree_with_cells(cells: usize, off_screen_label: &str) -> String {
@@ -5610,6 +6008,36 @@ mod tests {
     }
 
     #[test]
+    fn read_probe_counts_a_foreground_refusal_as_a_working_read() {
+        // #447: a 409 foreground_unproven is the runner reading and answering;
+        // only that refusal passes, any other error still fails the probe.
+        let probe = |status: &'static str, body: &'static str| {
+            let (base, server) = mock_runner(1, move |_| {
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            });
+            let mut client = RunnerClient::new(base).unwrap();
+            let ok = block(client.read_probe());
+            server.join().unwrap();
+            ok
+        };
+        assert!(probe(
+            "409 Conflict",
+            r#"{"value":{"error":"foreground_unproven","message":"distributed hits do not prove the foreground app"}}"#
+        ));
+        assert!(!probe(
+            "409 Conflict",
+            r#"{"value":{"error":"unknown error","message":"x"}}"#
+        ));
+        assert!(!probe(
+            "500 Internal Server Error",
+            r#"{"value":{"error":"foreground_unproven","message":"x"}}"#
+        ));
+    }
+
+    #[test]
     fn bounded_elements_read_is_capped_and_geometric() {
         let (base, server) = mock_runner(1, |request| {
             let line = request.lines().next().unwrap_or_default();
@@ -6300,5 +6728,239 @@ mod sized_screenshot_tests {
         for cause in ["connect", "runner_error", "other"] {
             assert!(!screenshot_failure_retryable(cause));
         }
+    }
+
+    #[test]
+    fn lock_confirms_delayed_transition_rejects_unconfirmed_and_skips_session_when_locked() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::sync::Arc;
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            async fn spawn_mock(
+                handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+            ) -> (String, tokio::task::JoinHandle<()>) {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let handler = Arc::new(handler);
+                let task = tokio::spawn(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let handler = handler.clone();
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            let n = stream.read(&mut buf).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let first_line = req.lines().next().unwrap_or("");
+                            let (status, body) = handler(first_line);
+                            let reason = if status == 200 { "OK" } else { "Internal Server Error" };
+                            let resp = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                });
+                (format!("http://{addr}"), task)
+            }
+
+            // 1. Delayed lock confirmation succeeds on the 3rd post-lock poll.
+            let polls = Arc::new(AtomicUsize::new(0));
+            let polls_c = polls.clone();
+            let (base, task) = spawn_mock(move |line| {
+                if line.starts_with("POST /session ") {
+                    (200, r#"{"value":{"sessionId":"S1"}}"#.to_string())
+                } else if line.starts_with("POST /session/S1/wda/lock ") {
+                    (200, r#"{"value":null}"#.to_string())
+                } else if line.starts_with("GET /wda/locked ") {
+                    let count = polls_c.fetch_add(1, Ordering::AcqRel);
+                    let locked = count >= 3;
+                    (200, format!(r#"{{"value":{locked}}}"#))
+                } else {
+                    (200, r#"{"value":null}"#.to_string())
+                }
+            })
+            .await;
+            let mut client = RunnerClient::new(&base).unwrap();
+            client.lock().await.expect("delayed lock confirms");
+            assert!(polls.load(Ordering::Acquire) >= 4);
+            task.abort();
+
+            // 2. Already-locked phone confirms immediately without creating a session.
+            let sessions = Arc::new(AtomicUsize::new(0));
+            let locks = Arc::new(AtomicUsize::new(0));
+            let sessions_c = sessions.clone();
+            let locks_c = locks.clone();
+            let (base, task) = spawn_mock(move |line| {
+                if line.starts_with("POST /session ") {
+                    sessions_c.fetch_add(1, Ordering::Relaxed);
+                    (500, r#"{"value":{"error":"session_blocked_while_locked"}}"#.to_string())
+                } else if line.contains("/wda/lock ") && line.starts_with("POST ") {
+                    locks_c.fetch_add(1, Ordering::Relaxed);
+                    (500, r#"{"value":{"error":"unexpected_lock"}}"#.to_string())
+                } else if line.starts_with("GET /wda/locked ") {
+                    (200, r#"{"value":true}"#.to_string())
+                } else {
+                    (200, r#"{"value":null}"#.to_string())
+                }
+            })
+            .await;
+            let mut client = RunnerClient::new(&base).unwrap();
+            client.lock().await.expect("already locked succeeds");
+            assert_eq!(sessions.load(Ordering::Relaxed), 0);
+            assert_eq!(locks.load(Ordering::Relaxed), 0);
+            task.abort();
+
+            // 3. Persistent false fails within the bounded deadline.
+            let (base, task) = spawn_mock(move |line| {
+                if line.starts_with("POST /session ") {
+                    (200, r#"{"value":{"sessionId":"S1"}}"#.to_string())
+                } else if line.starts_with("POST /session/S1/wda/lock ") {
+                    (200, r#"{"value":null}"#.to_string())
+                } else if line.starts_with("GET /wda/locked ") {
+                    (200, r#"{"value":false}"#.to_string())
+                } else {
+                    (200, r#"{"value":null}"#.to_string())
+                }
+            })
+            .await;
+            let mut client = RunnerClient::new(&base).unwrap();
+            let started = std::time::Instant::now();
+            let err = client.lock().await.unwrap_err();
+            assert!(
+                err.to_string().contains("did not report locked"),
+                "unexpected error: {err:#}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "exceeded lock deadline: {:?}",
+                started.elapsed()
+            );
+            task.abort();
+
+            // 4. Failed lock-status reads after POST wda/lock fail as unconfirmed.
+            let post_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let post_sent_c = post_sent.clone();
+            let (base, task) = spawn_mock(move |line| {
+                if line.starts_with("POST /session ") {
+                    (200, r#"{"value":{"sessionId":"S1"}}"#.to_string())
+                } else if line.starts_with("POST /session/S1/wda/lock ") {
+                    post_sent_c.store(true, Ordering::Release);
+                    (200, r#"{"value":null}"#.to_string())
+                } else if line.starts_with("GET /wda/locked ") {
+                    if post_sent_c.load(Ordering::Acquire) {
+                        (500, r#"{"value":{"error":"read_failed"}}"#.to_string())
+                    } else {
+                        (200, r#"{"value":false}"#.to_string())
+                    }
+                } else {
+                    (200, r#"{"value":null}"#.to_string())
+                }
+            })
+            .await;
+            let mut client = RunnerClient::new(&base).unwrap();
+            let err = client.lock().await.unwrap_err();
+            assert!(
+                err.to_string().contains("lock confirmation failed"),
+                "unexpected error: {err:#}"
+            );
+            task.abort();
+
+            // 5. Confirmed lock clears `last_actionable`, so a later busy-main
+            // probe with an unreadable lock state never restores `actionable: true`.
+            let locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let busy_unreadable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let locked_c = locked.clone();
+            let busy_c = busy_unreadable.clone();
+            let (base, task) = spawn_mock(move |line| {
+                if line.starts_with("GET /status ") {
+                    if busy_c.load(Ordering::Acquire) {
+                        (
+                            200,
+                            r#"{"value":{"ready":true,"busy":true,"busyMs":5000}}"#.to_string(),
+                        )
+                    } else {
+                        (200, r#"{"value":{"ready":true}}"#.to_string())
+                    }
+                } else if line.starts_with("POST /session ") {
+                    (200, r#"{"value":{"sessionId":"S1"}}"#.to_string())
+                } else if line.starts_with("POST /session/S1/wda/lock ") {
+                    locked_c.store(true, Ordering::Release);
+                    (200, r#"{"value":null}"#.to_string())
+                } else if line.contains("/wda/locked") {
+                    if busy_c.load(Ordering::Acquire) {
+                        (500, r#"{"value":{"error":"unavailable"}}"#.to_string())
+                    } else {
+                        let is_locked = locked_c.load(Ordering::Acquire);
+                        (200, format!(r#"{{"value":{is_locked}}}"#))
+                    }
+                } else if line.contains("/wda/apps/list") {
+                    (200, r#"{"value":[{"bundleId":"com.apple.springboard","pid":1}]}"#.to_string())
+                } else {
+                    (200, r#"{"value":null}"#.to_string())
+                }
+            })
+            .await;
+            let mut client = RunnerClient::new(&base).unwrap();
+            let (before_health, _) = client.probe_health_detailed().await;
+            assert!(before_health.actionable);
+            client.lock().await.expect("lock confirms");
+            busy_unreadable.store(true, Ordering::Release);
+            let (after_health, _) = client.probe_health_detailed().await;
+            assert!(after_health.up);
+            assert!(!after_health.actionable);
+            assert_eq!(after_health.locked, None);
+            task.abort();
+
+            // 6. Unconfirmed lock (POST accepted, confirmation times out) also
+            // clears `last_actionable`, so a later busy-main probe with an
+            // unreadable lock state cannot report `actionable: true`.
+            let busy_unconfirmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let busy_u = busy_unconfirmed.clone();
+            let (base, task) = spawn_mock(move |line| {
+                if line.starts_with("GET /status ") {
+                    if busy_u.load(Ordering::Acquire) {
+                        (
+                            200,
+                            r#"{"value":{"ready":true,"busy":true,"busyMs":5000}}"#.to_string(),
+                        )
+                    } else {
+                        (200, r#"{"value":{"ready":true}}"#.to_string())
+                    }
+                } else if line.starts_with("POST /session ") {
+                    (200, r#"{"value":{"sessionId":"S1"}}"#.to_string())
+                } else if line.starts_with("POST /session/S1/wda/lock ") {
+                    (200, r#"{"value":null}"#.to_string())
+                } else if line.contains("/wda/locked") {
+                    if busy_u.load(Ordering::Acquire) {
+                        (500, r#"{"value":{"error":"unavailable"}}"#.to_string())
+                    } else {
+                        (200, r#"{"value":false}"#.to_string())
+                    }
+                } else if line.contains("/wda/apps/list") {
+                    (200, r#"{"value":[{"bundleId":"com.apple.springboard","pid":1}]}"#.to_string())
+                } else {
+                    (200, r#"{"value":null}"#.to_string())
+                }
+            })
+            .await;
+            let mut client = RunnerClient::new(&base).unwrap();
+            let (before_health, _) = client.probe_health_detailed().await;
+            assert!(before_health.actionable);
+            assert!(client.lock().await.is_err());
+            busy_unconfirmed.store(true, Ordering::Release);
+            let (after_health, _) = client.probe_health_detailed().await;
+            assert!(after_health.up);
+            assert!(!after_health.actionable);
+            assert_eq!(after_health.locked, None);
+            task.abort();
+        });
     }
 }

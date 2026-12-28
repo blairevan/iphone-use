@@ -9,6 +9,8 @@
 //! iphone-use status  # is the phone ready for agents (exit 0 when it is)
 //! iphone-use try     # a harmless first run: open Settings, read it, go Home
 //! iphone-use login   # one-time browser sign-in + a QR code for the phone
+//! iphone-use login --account [--relay URL] # sign in to an account (no QR for the app)
+//! iphone-use logout / account # sign that account out / show it
 //! iphone-use test    # run a test suite (iphone-use-mcp test)
 //! iphone-use schedule # scheduled flows and suites (iphone-use-mcp schedule)
 //! iphone-use simulators # list iOS simulators (preview)
@@ -28,7 +30,9 @@ use clap::{Parser, Subcommand};
 use server::config::Config;
 use server::http::{self, AppState};
 
+mod account_cli;
 mod onboarding;
+mod remote_cli;
 
 /// PID file name inside the runtime dir.
 const PID_FILE: &str = "iphone-use.pid";
@@ -96,6 +100,15 @@ fn socket_host(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))
         .unwrap_or(host)
+}
+
+/// Where a helper on this Mac reaches the daemon: loopback when it listens on
+/// every interface, the configured address otherwise.
+fn loopback_authority(host: &str, port: u16) -> String {
+    match socket_host(host) {
+        "0.0.0.0" | "::" | "" => format!("127.0.0.1:{port}"),
+        _ => http_authority(host, port),
+    }
 }
 
 /// Format a configured host for an HTTP authority.
@@ -169,6 +182,13 @@ enum Command {
     /// Run after Save to Files completes. Use receive, status, stop or result.
     #[command(disable_help_flag = true)]
     Files {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// Drive the phone as a keyboard and mouse through an Android or ESP32
+    /// bridge, without the device runner (`iphone-use hid --help`).
+    #[command(disable_help_flag = true)]
+    Hid {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<std::ffi::OsString>,
     },
@@ -273,11 +293,6 @@ enum Command {
         #[command(subcommand)]
         action: server::release::Action,
     },
-    /// Explicitly configure, verify or close an authenticated HTTPS entry point.
-    Remote {
-        #[command(subcommand)]
-        action: server::remote_access::Action,
-    },
     /// Build, install and start the device runner on the connected iPhone.
     ///
     /// Keep the iPhone unlocked. Extra arguments go to the setup script
@@ -350,6 +365,10 @@ enum Command {
     },
     /// Sign this Mac's browser in with a one-time link and show a QR code
     /// for the iPhone, without typing the password.
+    ///
+    /// With `--account` (or `--relay <url>`): sign this computer in to your
+    /// iphone-use account instead, so the Phone Use Remote app signed in to
+    /// the same account lists it and connects without a QR code.
     Login {
         /// A named instance (a second phone); default: IPHONE_USE_INSTANCE.
         #[arg(long)]
@@ -357,6 +376,39 @@ enum Command {
         /// Print the link instead of opening the browser.
         #[arg(long)]
         no_open: bool,
+        /// Sign this computer in to an account (shows a code to confirm in
+        /// the browser) instead of making a browser sign-in link.
+        #[arg(long)]
+        account: bool,
+        /// The relay that names the account server (implies --account);
+        /// default: IPHONE_USE_RELAY_URL, else the public iphone-use relay.
+        #[arg(long, value_name = "URL")]
+        relay: Option<String>,
+    },
+    /// Sign this computer out of its account: remove it from your device
+    /// list, revoke the sign-in and delete account.json.
+    Logout {
+        /// A named instance (a second phone); default: IPHONE_USE_INSTANCE.
+        #[arg(long)]
+        instance: Option<String>,
+    },
+    /// Which account this computer is signed in to, and its device id.
+    /// Exit 0 when signed in.
+    Account {
+        /// A named instance (a second phone); default: IPHONE_USE_INSTANCE.
+        #[arg(long)]
+        instance: Option<String>,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Control the phone from any network: Tailscale or Cloudflare Tunnel.
+    Remote {
+        /// A named instance (a second phone); default: IPHONE_USE_INSTANCE.
+        #[arg(long, global = true)]
+        instance: Option<String>,
+        #[command(subcommand)]
+        action: Option<remote_cli::RemoteAction>,
     },
     /// Sign the app on the phone in from your own password vault
     /// (bitwarden-use), or enter the verification code it asks for.
@@ -463,7 +515,7 @@ fn take_instance(instance: Option<String>, args: Vec<String>) -> (Option<String>
 /// a stale cache costs at most a 2 s lookup. Silent on any failure.
 fn update_notice() {
     use server::update;
-    let token = std::env::var("GITHUB_TOKEN").ok();
+    let token = server::update::github_token(&server::update::process_env);
     let mut fetch = || {
         update::fetch_latest_tag_blocking(
             &update::Endpoints::github(),
@@ -485,7 +537,7 @@ fn update_notice() {
 fn upgrade(check_only: bool, json: bool) -> i32 {
     use server::update;
     let current = env!("CARGO_PKG_VERSION");
-    let token = std::env::var("GITHUB_TOKEN").ok();
+    let token = server::update::github_token(&server::update::process_env);
     let fetched = update::fetch_latest_tag_blocking(
         &update::Endpoints::github(),
         update::CHECK_TIMEOUT,
@@ -800,6 +852,7 @@ fn main() -> Result<()> {
     let result = match command {
         Command::Serve => serve(),
         Command::Files { args } => std::process::exit(server::file_handoff::main(&args)),
+        Command::Hid { args } => std::process::exit(server::hid::cli::main(&args)),
         Command::Stop => {
             let result = stop();
             // The daily "new version" line (stderr only). `serve` gets the same
@@ -875,7 +928,6 @@ fn main() -> Result<()> {
         Command::Device { query } => std::process::exit(device_query(query)),
         Command::Upgrade { check, json } => std::process::exit(upgrade(check || json, json)),
         Command::Release { action } => server::release::run(action),
-        Command::Remote { action } => server::remote_access::run(action),
         Command::Setup { instance, args } => {
             // `setup pause --instance i13`: clap's trailing args swallow a
             // flag written after the subcommand, which silently fell back to
@@ -975,9 +1027,29 @@ fn main() -> Result<()> {
             let target = onboarding::Target::resolve(instance.as_deref())?;
             std::process::exit(onboarding::run_try(&target)?)
         }
-        Command::Login { instance, no_open } => {
+        Command::Remote { instance, action } => {
             let target = onboarding::Target::resolve(instance.as_deref())?;
+            std::process::exit(remote_cli::run(&target, action)?)
+        }
+        Command::Login {
+            instance,
+            no_open,
+            account,
+            relay,
+        } => {
+            let target = onboarding::Target::resolve(instance.as_deref())?;
+            if account || relay.is_some() {
+                std::process::exit(account_cli::login(&target, relay, !no_open)?)
+            }
             std::process::exit(onboarding::run_login(&target, !no_open)?)
+        }
+        Command::Logout { instance } => {
+            let target = onboarding::Target::resolve(instance.as_deref())?;
+            std::process::exit(account_cli::logout(&target)?)
+        }
+        Command::Account { instance, json } => {
+            let target = onboarding::Target::resolve(instance.as_deref())?;
+            std::process::exit(account_cli::status(&target, json)?)
         }
         Command::Test { instance, args } => {
             let (instance, args) = take_instance(instance, args);
@@ -1125,6 +1197,28 @@ fn serve() -> Result<()> {
     run_server(cfg, state, dir)
 }
 
+/// Run the OCR warm-up once, shortly after start, outside the recognition
+/// lane: real reads never wait for it or answer busy because of it.
+/// Opt out with `IPHONE_USE_OCR_NO_PREWARM=1` (also off under `CI`). Daemons
+/// starting together take turns inside the helper, so only the first one
+/// compiles Vision's models; the others find them cached.
+fn spawn_ocr_prewarm() {
+    let disabled = std::env::var("IPHONE_USE_OCR_NO_PREWARM")
+        .is_ok_and(|value| !matches!(value.trim(), "" | "0" | "false"));
+    if disabled || std::env::var_os("CI").is_some() {
+        tracing::info!("OCR warm-up disabled");
+        return;
+    }
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        match server::ocr::prewarm().await {
+            Ok(Some(took)) => tracing::info!(ms = took.as_millis() as u64, "OCR warm-up done"),
+            Ok(None) => tracing::debug!("OCR warm-up skipped: OCR never used on this instance"),
+            Err(error) => tracing::warn!("OCR warm-up failed: {error:#}"),
+        }
+    });
+}
+
 /// First fetch of the flow registry shortly after start, then a refresh
 /// whenever the store is older than `flows::AUTO_UPDATE_TTL`. Only the default
 /// instance does it (test daemons must not write the user's store); opt out
@@ -1174,7 +1268,7 @@ fn spawn_flow_registry_refresh() {
 /// and stash it in `AppState.latest_release` for `/agent/status` to report.
 ///
 /// Same lookup as `iphone-use upgrade` (`server::update`): the GitHub API
-/// (honouring `GITHUB_TOKEN`), falling back to the `releases/latest` redirect,
+/// (honouring `GH_TOKEN` / `GITHUB_TOKEN`), falling back to the `releases/latest` redirect,
 /// which has no anonymous rate limit. Each result also refreshes the CLI's
 /// notice cache. Disabled by `IPHONE_USE_NO_UPDATE_CHECK`,
 /// `USE_NO_UPDATE_CHECK` or `CI`.
@@ -1184,7 +1278,7 @@ fn spawn_update_check(state: Arc<AppState>) {
         tracing::info!("update check disabled (opt-out environment variable set)");
         return;
     }
-    let token = std::env::var("GITHUB_TOKEN").ok();
+    let token = server::update::github_token(&server::update::process_env);
     tokio::spawn(async move {
         let endpoints = update::Endpoints::github();
         loop {
@@ -1238,10 +1332,23 @@ fn run_server(cfg: Config, state: Arc<AppState>, runtime_dir: std::path::PathBuf
         // Daily release check → /agent/status {version, latest, update_available}.
         spawn_update_check(state.clone());
 
+        // Remote access (Tailscale / Cloudflare Tunnel): keep the helpers
+        // `iphone-use remote …` turned on running (see `remote`).
+        server::remote::spawn_supervisor(server::remote::SupervisorInputs {
+            state_dir: server::instance::current().state_dir.clone(),
+            instance: server::instance::current().name.clone(),
+            upstream: format!("http://{}", loopback_authority(&cfg.host, cfg.port)),
+            port: cfg.port,
+            password_set: cfg.password.is_some(),
+        });
+
         // Keep the flow registry on this Mac fresh so `registry` hints have
         // something to name. Runs `iphone-use-mcp flow update`, never a
         // second implementation of fetching and verification.
         spawn_flow_registry_refresh();
+        // Pay Vision's model compile for OCR now rather than on an agent's
+        // first read (see `ocr::prewarm`); it does not block real reads.
+        spawn_ocr_prewarm();
         // Anonymous usage telemetry: a no-op unless a project token is set and
         // the user has not opted out (see `telemetry`, docs/telemetry.md).
         server::telemetry::init_from_env(server::instance::current().state_dir.clone());
@@ -1328,11 +1435,17 @@ fn run_server(cfg: Config, state: Arc<AppState>, runtime_dir: std::path::PathBuf
             server::device_identity::spawn(state.clone());
         }
 
-        // The cloud relay, when configured: reach this daemon from anywhere.
-        if let Some(relay) = cfg.relay_url.clone() {
-            server::relay_client::spawn(move || Some(relay.clone()), server::instance::current().state_dir.clone(), cfg.port,
+        // Pin remote ingress to the explicitly validated startup profile.
+        let relay_url = {
+            let relay = cfg.relay_url.clone();
+            move || relay.clone()
+        };
+        if cfg.relay_url.is_some() {
+            server::relay_client::spawn(relay_url.clone(), server::instance::current().state_dir.clone(), cfg.port,
                 core::auth::sign(&state.secret, "relay-ingress-v1"), state.public_url.clone());
         }
+        // Signed in: keep this Mac listed in the account's device directory.
+        server::account::spawn(state.clone(), server::account::Describe::mac(), relay_url);
         let app = http::router(state);
         let serve_result = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .with_graceful_shutdown(shutdown_signal())

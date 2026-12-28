@@ -3,16 +3,29 @@ on:
   push:
     branches: [main]
   pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
+# Runner choice: when the repository variable SELF_HOSTED_RUNNER names a
+# self-hosted runner label (e.g. "build"), same-repository runs go there and
+# fork PRs keep the GitHub-hosted image, so outside code never executes on our
+# machine. Delete the variable to return everything to GitHub-hosted runners.
 jobs:
   scan:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && fromJSON(format('["self-hosted","{0}"]', vars.SELF_HOSTED_RUNNER)) || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: hashgraph-online/ai-plugin-scanner-action@37a0b7035b989c0bcd1177dd7f6c77b49dab7c2f # v1.2.809; scanner 3.58.0
+      - uses: hashgraph-online/ai-plugin-scanner-action@13283b4a4ad4b645560639cf6648f3cf3014ca61 # scanner 3.62.0
+        # The old plugin-scanner and new hol-guard distributions share files.
+        # Isolate all pip installs from previous jobs on persistent runners.
+        env:
+          PIP_TARGET: ${{ runner.temp }}/scanner-${{ github.run_id }}-${{ github.run_attempt }}
+          PYTHONPATH: ${{ runner.temp }}/scanner-${{ github.run_id }}-${{ github.run_attempt }}
+          PIP_UPGRADE: "1"
         with:
           plugin_dir: .
           min_score: 80

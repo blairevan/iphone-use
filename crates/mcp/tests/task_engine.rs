@@ -176,6 +176,53 @@ async fn done_without_the_requested_result_is_not_reported_as_success() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opening_and_leaving_the_same_page_three_times_ends_the_task() {
+    let _serial = SERIAL.lock().await;
+    let flows = tempfile::tempdir().unwrap();
+    std::env::set_var("IPHONE_USE_FLOWS_DIR", flows.path());
+    let inputs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = inputs.clone();
+    // The list, or the page a tap opens; "back" returns to the list.
+    let daemon_url = serve(move |method, path, body| {
+        let mut seen = seen.lock().unwrap();
+        let opened = seen.last().is_some_and(|t| t == "tap");
+        let reply = match (method, path.split('?').next().unwrap_or("")) {
+            ("GET", "/agent/status") => json!({"ok": true, "drivable": true, "backend": "direct"}),
+            ("GET", "/agent/elements") => json!({"snapshot": if opened { "s2" } else { "s1" }, "elements": [
+                {"kind": "Application", "label": "设置"},
+                {"kind": "Button", "label": if opened { "电池健康" } else { "电池" }, "rect": [20, 200, 400, 50]}
+            ]}),
+            ("POST", "/agent/input") => {
+                let action: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                seen.push(action["type"].as_str().unwrap_or("").to_string());
+                json!({"ok": true})
+            }
+            ("GET", "/agent/screenshot") => return (200, "PNG".into()),
+            ("POST", "/agent/owner") => json!({"ok": true, "owner": null}),
+            _ => return (404, json!({"ok": false}).to_string()),
+        };
+        (200, reply.to_string())
+    });
+    let model = serve(move |_, _, body| {
+        let body: Value = serde_json::from_str(body).unwrap();
+        let system = body["messages"][0]["content"].as_str().unwrap_or("");
+        let content = if system.contains("operate a real iPhone") {
+            if body.to_string().contains("电池健康\\\"\\n") { r#"{"operation":"BACK","target":null}"# }
+            else { r#"{"operation":"CLICK","target":0}"# }
+        } else {
+            r#"{"goal_achieved":false,"summary":"没有找到。"}"#
+        };
+        (200, json!({"choices":[{"message":{"content":content}}]}).to_string())
+    });
+    let mut req = request(&model);
+    req.goal = "找到隐藏的开关".into();
+    let id = task::start(req, |owner| DaemonClient::new(daemon_url.clone(), None).with_owner(owner)).ok().unwrap();
+    let blocked = wait_for(&id, "blocked").await;
+    assert!(blocked["error"].as_str().unwrap_or("").contains("back and forth"), "{blocked}");
+    assert_eq!(*inputs.lock().unwrap(), ["tap", "back", "tap", "back", "tap", "back"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicitly_opened_app_can_start_fresh_without_changing_the_default() {
     let _serial = SERIAL.lock().await;
     let flows = tempfile::tempdir().unwrap();
@@ -374,4 +421,52 @@ async fn a_free_model_falls_through_the_gateways_free_list() {
     let first_good = asked.iter().position(|m| m == "good/model:free").unwrap();
     assert_eq!(&asked[..first_good], ["gone/model:free", "busy/model:free", "invalid/model:free"], "{asked:?}");
     assert!(asked[first_good..].iter().all(|m| m == "good/model:free"), "the one that answered is tried first afterwards: {asked:?}");
+}
+
+/// Every free model fails on a screenshot: the step is answered from the
+/// screen's text, and later steps send no screenshot at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn free_models_answer_without_a_screenshot_when_none_can_read_it() {
+    let _serial = SERIAL.lock().await;
+    let flows = tempfile::tempdir().unwrap();
+    std::env::set_var("IPHONE_USE_FLOWS_DIR", flows.path());
+    let phone = Arc::new(Phone { paid: Mutex::new(true), inputs: Mutex::new(Vec::new()) });
+    let daemon_url = fake_daemon(phone.clone());
+    // (model, with a screenshot) of every step decision.
+    let steps: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let steps_c = steps.clone();
+    let gateway = serve(move |method, path, body| {
+        if method == "GET" && path == "/models" {
+            return (200, json!({"data": [
+                {"id": "eyes/one:free", "architecture": {"input_modalities": ["text", "image"]}},
+                {"id": "eyes/two:free", "architecture": {"input_modalities": ["text", "image"]}}
+            ]}).to_string());
+        }
+        let request: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let model = request["model"].as_str().unwrap_or("").to_string();
+        let image = request["messages"][1]["content"].is_array();
+        let content = if request["messages"][0]["content"].as_str().unwrap_or("").contains("operate a real iPhone") {
+            let mut steps = steps_c.lock().unwrap();
+            steps.push((model.clone(), image));
+            if steps.iter().filter(|(_, image)| !image).count() < 3 {
+                r#"{"operation":"WAIT","target":null,"text":null,"reason":"loading"}"#
+            } else {
+                r#"{"operation":"DONE","target":null,"text":null,"reason":"already paid"}"#
+            }
+        } else {
+            r#"{"goal_achieved":true,"summary":"已经付好了。"}"#
+        };
+        if image || model == "eyes/one:free" {
+            return (503, json!({"error": "unavailable"}).to_string());
+        }
+        (200, json!({"choices": [{"message": {"content": content}}]}).to_string())
+    });
+    let mut request = request(&gateway);
+    request.models.as_mut().unwrap().assist[0].model = "free".into();
+    let id = task::start(request, |owner| DaemonClient::new(daemon_url.clone(), None).with_owner(owner)).ok().unwrap();
+    let done = wait_for(&id, "done").await;
+    assert_eq!(done["models_used"]["assist"], "eyes/two:free", "{done}");
+    let steps: Vec<(String, bool)> = steps.lock().unwrap().clone();
+    let expected = [("eyes/one:free", true), ("eyes/two:free", true), ("eyes/one:free", false), ("eyes/two:free", false), ("eyes/two:free", false)];
+    assert_eq!(steps, expected.map(|(m, image)| (m.to_string(), image)));
 }

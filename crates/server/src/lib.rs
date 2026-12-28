@@ -1,3 +1,5 @@
+pub mod account;
+pub mod account_grant;
 pub mod action_feedback;
 pub mod action_trace;
 pub mod activity;
@@ -9,6 +11,7 @@ pub mod apps;
 pub mod boot;
 pub mod browser_boundary;
 pub mod collect;
+pub mod checkout_guard;
 pub mod config;
 pub mod crash;
 pub mod credentials;
@@ -18,10 +21,12 @@ pub mod file_handoff;
 pub mod focus;
 pub mod guard;
 pub mod h264sps;
+pub mod hid;
 pub mod home_layout;
 pub mod http;
 pub mod input_continuation;
 pub mod instance;
+pub mod jwt;
 pub mod keep_awake;
 pub mod keep_runner;
 pub mod lease_identity;
@@ -44,6 +49,7 @@ pub mod redaction;
 pub mod relay_client;
 pub mod release;
 pub mod remote_access;
+pub mod remote;
 pub mod runner;
 pub mod runner_token;
 pub mod runtime_dir;
@@ -75,3 +81,17 @@ pub mod wifi;
 pub use ::core as core_crate;
 pub use iphone_use_mcp::safe_log;
 pub mod observation;
+
+pub mod image_assertion;
+
+mod login_code;
+
+mod login_web;
+
+// Both the phone and desktop builds explicitly select ring in Cargo.toml.
+// Keep the same provider until a replacement has passed the iOS cross-build
+// and the legacy lockdown handshake tests. Do not change TLS policy in CI.
+#[expect(deprecated, reason = "rustls 0.23.48 marks ring as lacking post-quantum support")]
+pub(crate) fn transport_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}

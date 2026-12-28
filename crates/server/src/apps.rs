@@ -33,6 +33,26 @@ pub fn cache_get_within(target: &str, max_age: Duration) -> Option<Value> {
     (at.elapsed() < max_age.min(CACHE_TTL)).then(|| body.clone())
 }
 
+/// The last inventory read for `target`, however old, with its age. Only a
+/// launch preflight that could not reach CoreDevice in time falls back to it:
+/// apps are rarely removed, and launching one that was removed still fails on
+/// the phone itself, so an old list can let a launch through but never
+/// invents one.
+pub fn cache_get_stale(target: &str) -> Option<(Duration, Value)> {
+    let guard = CACHE.lock().ok()?;
+    let (at, body) = guard.as_ref()?.get(target)?;
+    Some((at.elapsed(), body.clone()))
+}
+
+/// Test support: store `body` as if it had been read `age` ago.
+#[doc(hidden)]
+pub fn cache_put_aged(target: &str, body: &Value, age: Duration) {
+    let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+    if let Ok(mut guard) = CACHE.lock() {
+        guard.get_or_insert_with(HashMap::new).insert(target.to_string(), (at, body.clone()));
+    }
+}
+
 pub fn cache_put(target: &str, body: &Value) {
     if let Ok(mut guard) = CACHE.lock() {
         guard
@@ -218,4 +238,35 @@ mod tests {
         assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(rfc3339(1_788_606_120), "2026-09-05T11:02:00Z");
     }
+}
+
+// Never return the enclosing enrollment or arbitrary fields from it.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn paired_inventory(bytes: &[u8], target: &str) -> Option<Value> {
+    if target.is_empty() || bytes.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut profile: Value = serde_json::from_slice(bytes).ok()?;
+    let inventory = profile.get_mut("inventory")?.take();
+    (profile["id"] == target
+        && inventory["udid"] == target
+        && inventory["ok"] == true
+        && inventory["source"] == "paired_snapshot"
+        && !inventory["apps"].as_array()?.is_empty())
+    .then_some(inventory)
+}
+
+#[test]
+fn pairing_inventory_is_scoped_and_excludes_credentials() {
+    let mut profile = json!({"id":"abc","key":"private","inventory":{
+        "ok":true,"udid":"abc","source":"paired_snapshot","apps":[{"bundle":"test.clock"}]}});
+    let read = |v: &Value, id| paired_inventory(v.to_string().as_bytes(), id);
+    assert_eq!(read(&profile, "abc").unwrap(), profile["inventory"]);
+    assert!(read(&profile, "other").is_none());
+    profile["inventory"]["udid"] = json!("other");
+    assert!(read(&profile, "abc").is_none());
+    profile["inventory"]["udid"] = json!("abc");
+    profile["inventory"]["apps"] = json!([]);
+    assert!(read(&profile, "abc").is_none());
+    assert!(read(&json!({}), "abc").is_none());
 }

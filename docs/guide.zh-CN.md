@@ -109,7 +109,7 @@ iphone-use upgrade --json     # 同上，JSON：name、current、latest、update
 
 安装器把 `~/.local/bin/iphone-use` 链到 app 的可执行文件。`upgrade`、`upgrade --check` 和 `upgrade --json` 都只报告版本，不替换程序、插件或 skill。独立的 `release trust`／`release verify`／`release install --confirm` 路径验证完整签名离线包，包含信任根轮换、过期及防降级检查；初始信任根必须通过独立渠道核对后显式导入，不默认信任上游公钥。详见[签名发布](security/signed-releases.md)及[验收状态](security/hardening-status.md)。
 
-daemon 每天检查一次 GitHub，在 `/agent/status` 里报 `version` / `latest` / `update_available`，网页会挂横幅。一次性命令（`iphone-use stop`）每天最多在 stderr 打一行 `iphone-use X is available (you have Y). Upgrade: iphone-use upgrade`（缓存在 `${XDG_CACHE_HOME:-~/.cache}/iphone-use/update-check.json`，超时 2 秒）。设了 `CI`、`IPHONE_USE_NO_UPDATE_CHECK` 或 `USE_NO_UPDATE_CHECK`，每日检查和提示都关掉。安装器具体校验什么见[运维 → 升级](#升级-1)。
+daemon 每天检查一次 GitHub，在 `/agent/status` 里报 `version` / `latest` / `update_available`，网页会挂横幅。一次性命令（`iphone-use stop`）每天最多在 stderr 打一行 `iphone-use X is available (you have Y). Upgrade: iphone-use upgrade`（缓存在 `${XDG_CACHE_HOME:-~/.cache}/iphone-use/update-check.json`，超时 2 秒）。设了 `CI`、`IPHONE_USE_NO_UPDATE_CHECK` 或 `USE_NO_UPDATE_CHECK` / `USE_NO_AUTOUPDATE`，每日检查和提示都关掉。安装器具体校验什么见[运维 → 升级](#升级-1)。
 
 **无人值守升级默认禁用。** 安装器写入持久禁用标记，并禁用、卸载旧的 `com.leeguoo.iphone-use.autoupdate` 任务；确认停止前不删除任务 plist。旧的 `IPHONE_USE_AUTO_UPDATE=1` 不再开启自动安装。若安装器本身由旧升级任务启动，只禁用后续调度，不中途杀死正在进行的安装事务。
 
@@ -150,7 +150,72 @@ daemon 每天检查一次 GitHub，在 `/agent/status` 里报 `version` / `lates
 
 ## 用原生 iOS App 操作手机
 
-`apps/ios` 是原生 SwiftUI App（最低部署版本 iOS 15）。**扫码连接**：在 Mac 上打开 iphone-use 页面，点工具栏的「扫码」，用 App 扫一下就连上（用 iPhone 自带相机扫也行，还能直接在浏览器里控制）。二维码只能用一次、5 分钟内有效；App 会保存一个设备令牌自动续登录，改控制密码会让所有已配对的手机失效。也可以手动填地址和控制密码。App 用系统硬件解码播放 H.264 画面，点击、长按、滑动、按住拖动、输入文字和回主屏幕都发到 `POST /control`，跟网页走同一套接口。被控的那台 iPhone 要保持解锁：iOS 不允许自动化输入锁屏密码，所以手机锁着时 App 几秒内就会提示「请解锁」，解锁后马上连上。遇到 App 禁止截屏的界面（支付、银行类 App），画面不再是一片白，而是显示守护进程按控件树画的线框图。安装：App 不上 App Store，用你自己的签名团队（就是 `iphone-use setup` 给 runner 用的那个）编译安装：运行 `iphone-use setup-app`。它会下载本版本的 App 源码（`iphone-use-app.tar.gz`，校验 SHA-256），用你的团队编译，再用 `devicectl` 装到手机上。付费开发者团队装的是带**本机控制**的完整版：App 里的网络扩展在手机上自己启动 runner，运行时不需要 Mac（iOS 17.4 及以上）；首次配对要插一次 USB 线，`setup-app` 会生成配对记录交给 App，之后在手机上打开 Phone Use › 设置 › 本机控制 › 启用本机控制，并允许添加 VPN 配置。本机控制运行时占用手机的自动化会话，Mac 端 runner 启动不了（会一直等待）。要回到由 Mac 控制，先在 App 里停止本机控制（本机控制 › 停止本机控制），再运行 `iphone-use setup resume`；`iphone-use setup pause` 则是停掉 Mac 端 runner，让本机控制能启动。免费 Apple ID 签不了网络扩展，装的是远程版，只能控制 Mac 托管的手机（用上面的扫码连接）；付费团队也可以用 `--remote-only` 只装远程版。
+`apps/ios` 是原生 SwiftUI App（最低部署版本 iOS 15）。**扫码连接**：在 Mac 上打开 iphone-use 页面，点工具栏的「扫码」，用 App 扫一下就连上（用 iPhone 自带相机扫也行，还能直接在浏览器里控制）。二维码只能用一次、5 分钟内有效；App 会保存一个设备令牌自动续登录，改控制密码会让所有已配对的手机失效。也可以手动填地址和控制密码。App 用系统硬件解码播放 H.264 画面，点击、长按、滑动、按住拖动、输入文字和回主屏幕都发到 `POST /control`，跟网页走同一套接口。被控的那台 iPhone 要保持解锁：iOS 不允许自动化输入锁屏密码，所以手机锁着时 App 几秒内就会提示「请解锁」，解锁后马上连上。遇到 App 禁止截屏的界面（支付、银行类 App），画面不再是一片白，而是显示守护进程按控件树画的线框图。
+
+### 安装 App
+
+App 不上 App Store，用你自己的签名团队（就是 `iphone-use setup` 给 runner 用的那个）编译安装：
+
+```bash
+iphone-use setup-app            # 第二台手机加 --instance <名字>
+```
+
+它会下载本版本的 App 源码（`iphone-use-app.tar.gz`，校验 SHA-256），用你的团队编译，再用 `devicectl` 装到手机上。装到哪个版本取决于团队：
+
+- **付费开发者团队：带本机控制的完整版。** App 里的网络扩展在手机上自己启动 runner，运行时不需要 Mac（iOS 17.4 及以上）。首次配对要插一次 USB 线，`setup-app` 会生成配对记录交给 App；之后在手机上打开 Phone Use › 设置 › 本机控制 › 启用本机控制，并允许添加 VPN 配置。本机控制运行时占用手机的自动化会话，Mac 端 runner 启动不了（会一直等待）。要回到由 Mac 控制，先在 App 里停止本机控制（本机控制 › 停止本机控制），再运行 `iphone-use setup resume`；`iphone-use setup pause` 则是停掉 Mac 端 runner，让本机控制能启动。
+- **免费 Apple ID：远程版。** iOS 不让免费团队签网络扩展，这一版只能控制 Mac 托管的手机（用上面的扫码连接）。付费团队也可以用 `--remote-only` 只装远程版。
+
+`--no-install` 只编译不安装，`--no-pair` 跳过 USB 配对。在仓库里用 `IPHONE_USE_APP_SRC=$PWD iphone-use setup-app` 编译当前检出的源码（需要 `xcodegen`、`scripts/build-browser-session.sh device` 和 `experiments/phone-self-host/launcher/build.sh` 编出的启动库；见 `apps/ios/README.md`）。
+
+## 在任意网络远程控制（Tailscale / Cloudflare Tunnel）
+
+daemon 只在这台 Mac 上监听。要在别的网络（蜂窝、公司、酒店）控制手机，让 daemon 替你开一条隧道。两种方式重装、升级后都还在，也都照样要 daemon 密码。
+
+**Tailscale**（推荐：只有自己的设备能连，端到端加密，实时画面完整）：
+
+```bash
+iphone-use remote tailscale on        # 第一次会打印登录链接，打开登录即可
+```
+
+iphone-use 会像 Rex 那样，以独立设备的身份加入你的 tailnet，设备名是 `iphone-use`（第二台手机是 `iphone-use-<实例名>`）。它靠随包附带的小程序 `iphone-use-tailnet`（基于 Tailscale 的 `tsnet`）跑在 daemon 旁边，这台 Mac 上不用装或登录 Tailscale App。在任何登录了你 Tailscale 的设备上，用浏览器或 Phone Use Remote App 打开 `https://iphone-use.<tailnet>.ts.net`，或 `http://<tailnet IP>:44321`。默认只放行拥有这个节点的 Tailscale 账号的设备；加 `--allow-tailnet-members` 放行 tailnet 里的其他人（他们仍要输密码）。其他选项：`--hostname NAME`；`--auth-key-file FILE` 用一次性 auth key 入网，不走登录链接，key 不能写在命令行上；`--control-url URL` 用于 Headscale。`off` 停止服务但保留登录，`login` 重新给一个登录链接，`logout` 退出登录，`rename NAME` 改设备名。
+
+HTTPS 地址要在 Tailscale 管理后台 › DNS 里打开 **HTTPS Certificates**。没打开时只能用明文地址，浏览器在明文页面上用不了 WebCodecs，画面会退回 MJPEG。
+
+**Cloudflare Tunnel**（对方设备不用装 Tailscale；需要先 `brew install cloudflared`）：
+
+```bash
+iphone-use remote cloudflare on                     # quick tunnel，不用账号
+iphone-use remote cloudflare on --token-file token.txt --url https://phone.example.com
+```
+
+不带 token 时开的是 quick tunnel：随机的 `https://….trycloudflare.com` 地址，daemon 每次重启都会变。Cloudflare 在 quick tunnel 上会把流式响应攒到结束才发，所以那里的实时画面是一张张截图（每秒约两张），点击、输入和 agent 照常可用。要实时视频就用 named tunnel：在 Cloudflare Zero Trust › Networks › Tunnels 新建一条，把一个公网域名指向 `http://localhost:44321`，把 token 存进文件，两个参数一起传。named tunnel 的域名前面加 Cloudflare Access 只适合浏览器使用：App 和 agent 过不了 Access 登录。
+
+之后：
+
+- `iphone-use remote status` 显示开了哪些、地址是什么（脚本用 `--json`）；`/agent/status` 的 `remote` 字段内容相同。
+- `iphone-use remote pair` 打印这个地址的一次性二维码和链接，用你要拿来远程控制的手机或电脑扫。网页上的「扫码」也会把远程地址排在最前面。
+- 别的电脑上的 agent 和 MCP 客户端：`IPHONE_USE_URL=<地址> IPHONE_USE_TOKEN=<daemon 密码或 agent token>`。
+- daemon 没设密码时拒绝开启远程访问。两个小程序的日志在 `~/.iphone-use/remote/`（`tailnet.log`、`cloudflared.log`）；Tailscale 小程序不向 Tailscale 上传日志。
+
+## 登录账号（App 不用扫码就能找到这台 Mac）
+
+可选。这台 Mac 和 Phone Use Remote App 登录同一个 iphone-use 账号后，App 会在「我的设备」里列出它，点一下就连上，不用扫码。不登录账号时，扫码配对照样能用。
+
+```bash
+iphone-use login --account            # 打印一个链接和一组验证码，在浏览器里确认
+iphone-use account                    # 这台 Mac 登录的是谁，设备 id 是什么
+iphone-use logout                     # 从设备列表移除并退出登录
+```
+
+不带参数的 `iphone-use login` 仍然是上面那个一次性浏览器登录链接；加 `--account`（或 `--relay <地址>`）才是登录账号。`--instance NAME` 只给这个实例登录。登录信息存在 `~/.iphone-use/account.json`（只有你自己能读），正在运行的 daemon 几秒内就会读到。之后 daemon 会：
+
+- 把这台 Mac 的名字和地址（局域网地址、中继地址，设了 `IPHONE_USE_PUBLIC_URL` 时还有它）写进你的设备列表，每 10 分钟和地址变化时更新；
+- 用账号的中继打开云中继，除非 `IPHONE_USE_RELAY_URL` 指定了别的中继或设成 `off`。和其他远程访问一样，中继要求 daemon 设了密码；
+- 允许 App 用它的账号登录代替配对码连接，但只认同一个人登录的 App。
+
+账号服务器结束了这次登录（你在别处退出了全部登录，或登录过期）时，`iphone-use account` 会提示，App 也不能再通过账号连这台 Mac；重新运行 `iphone-use login --account` 即可。
+
+**自己部署服务器。** 用哪个登录服务器由中继告诉 daemon，所以自建时只要给出你的中继地址：`iphone-use login --account --relay https://relay.example.com`（或设置 `IPHONE_USE_RELAY_URL`）。中继和登录服务器各要配置什么，见 [docs/design/accounts.md](design/accounts.md)。
 
 ## Agent API
 
@@ -187,12 +252,12 @@ daemon 每天检查一次 GitHub，在 `/agent/status` 里报 `version` / `lates
 
 ### agent 必须遵守的语义
 
-- **只看 `drivable:true`**（以及 `runner_actionable:true`）。`device_state` 取值：`ready`、`locked`、`blocked`、`offline`、`releasing`、`released`、`reconnecting`；`mode` 是 `agent` 或 `offline`。
+- **只看 `drivable:true`**（以及 `runner_actionable:true`）。`screen_reads_ok:false` 表示能操作、但读不到控件树，改用 OCR 和坐标点击。`device_state` 取值：`ready`、`locked`、`blocked`、`offline`、`releasing`、`released`、`reconnecting`；`mode` 是 `agent` 或 `offline`。
 - **至多送达一次。** 派发前过期返回 `408 not_sent`，`retry_safe:true`。派发后传输失败 `502`，派发后超时 `504`，两者都是 `outcome_unknown`、`retry_safe:false`：先看屏幕，再决定要不要再来一次。设备 runner 在触屏前就拒绝的动作返回 `422 runner_rejected`（`not_sent`，`retry_safe:true`）；`runner_error` 带着 runner 自己给的原因。
 - **目标绑定快照。** 元素索引只在同一次 `/agent/elements` 返回的 `snapshot` 下有效，树变了就 `409 stale_element_snapshot`。精确标签点按在零匹配或多匹配时都不动作。脚本里存标签、identifier、locator，不存索引和快照令牌。
 - **元素级动作。** `set_value` 直接写字段（先清再填），带 `element` 的 `scroll` 把手势限制在该元素内，`perform` 调用命名能力（`increment`、`decrement`、`adjust`、`toggle`、`menu`、`double_tap`、`two_finger_tap`、`scroll_to_visible`、`pinch`、`rotate`、`force_press`）。`force_press` 需要 3D Touch：iPhone XR / 11 之后的机型上 runner 在触屏前就拒绝，daemon 返回 `422 force_press_unsupported`（`not_sent`，`retry_safe:true`），改用 `menu`（长按）。`{"type":"scroll","page":true,"dy":N}` 滚动页面本身：daemon 找到页面的滚动视图，从避开输入框、按钮、内层滚动区和工具栏的位置起手（找不到时返回 `422 no_page_scroller`）。盖在 app 上的系统层（通知横幅、灵动岛、锁屏）里的行带 `overlay` 字段（`notification`、`dynamic_island`、`cover_sheet`）。`IPHONE_USE_ELEMENTS_AFFORDANCES=1` 让树上标出每行支持哪些动作。
 - **会点歪的点击直接拒绝。** 要点的元素中心被别的控件盖住（固定标题栏、键盘、悬浮按钮）时，返回 `409 element_occluded`、`not_sent`：先用 `perform` 的 `scroll_to_visible` 把它滚出来，重新读一次再点；目标被 runner 标成 `visible:false`（在树里但没画出来，比如 Chrome 压在网页后面的标签页网格）时返回 `409 element_not_visible`。确实要点那个位置就加 `"allow_occluded":true`。按文字点击可以加 `"kind":"Button"` 限定类型，屏幕外的行不会和屏幕上的同名行抢匹配。
-- **`set_value` 写完会读回核对。** 字段没变（网页输入框常常不认直接写入）就返回 `409 value_not_applied`、`outcome:"no_effect"`，改成先点输入框再用 `text` 输入。输入框自己加的格式（分隔符、空格）算写入成功。
+- **`set_value` 写完会读回核对。** 字段没变（网页输入框常常不认直接写入）就返回 `409 value_not_applied`、`outcome:"no_effect"`，改成先点输入框再用 `text` 输入。输入框自己加的格式（分隔符、空格）算写入成功。密码框读不出内容，只看得出空不空：直接写入后仍是空的，`set_value` 会自己点一下输入框再用键盘输进去，还是空的才返回 `409 value_not_applied`。
 - **禁止截屏的界面**（PayPay、银行、钱包）从 `/agent/screenshot` 拿到的是线框图，响应头带 `X-Capture-Redacted: 1`。在这类界面上按元素操作，不要对着空白截图做视觉识别。
 - **每个 `/agent/*` 响应都带耗时**：JSON 里有 `timing`（`total_ms`、`runner_ms`、`daemon_ms`，以及每个 runner 调用的次数、毫秒和字节数），另有 `Server-Timing` 响应头；每个请求还会在 `~/.iphone-use/agent-timing.jsonl` 里记一行（只有路径、owner 和耗时，从不记请求内容或屏幕内容）。
 - 不认识的动作 `type` 返回 `400 invalid_action` 和支持的类型列表；常见的猜测（`scroll_into_view`、`click`、`fill` 等）还会直接给出该发的请求。
@@ -255,12 +320,13 @@ verb 定义在 `~/.iphone-use/intents-registry.json`（从 [`deploy/intents-regi
 
 | 分组 | 工具 |
 |---|---|
-| 看 | `phone_status`、`phone_capabilities`（这个版本支持什么，以及此刻能不能用；不唤醒手机、不占租约）、`phone_screenshot`、`phone_elements`（带 `registry` 块，列出当前屏幕上这个 app 已安装的 flow） |
+| 看 | `phone_status`、`phone_capabilities`（这个版本支持什么，以及此刻能不能用；不唤醒手机、不占租约）、`phone_screenshot`、`phone_elements`（带 `registry` 块，列出当前屏幕上这个 app 已安装的 flow）、`phone_read_value`（读一个元素的完整 AX 值，不点、不占租约，给 `value_truncated` 的行用）、`phone_subtree`（只读一个元素的有界子树）、`phone_scroll_find`（找一个精确标签，最多滑 `max_swipes` 次）、`phone_collect_list`（一次调用翻页读完一个列表）、`phone_screen`（在支持 MCP Apps 的客户端里打开实时画面面板；`phone_screen_frame` 是它的帧传输，对模型隐藏）、`phone_instances`（本机装了哪些手机实例及其只读状态；任何调用传 `instance` 选其一）、`phone_apps`（按名字查 app 的 bundle id，不用猜）、`phone_home_layout`（不打开任何东西就读出全部主屏页面、Dock、文件夹和小组件；`backup` / `preview` / `apply` / `restore` 可写） |
 | 动 | `phone_tap`、`phone_tap_element`（绑定快照）、`phone_tap_label`（精确标签唯一）、`phone_scroll`、`phone_type`（中文无损）、`phone_key`、`phone_shortcut`（`home` / `spotlight`）——每个都可选传 `observe` |
 | 批 | `phone_run_steps`：最多 24 步，含 `tap_locator`、`launch_app`、`picker`、`alert`、`perform`（切换开关、调节滑块）、长按 / 多指长按 / 滑动 / 拖动、`wait_for`；`phone_jev_run`：把整个目标交给手机上的快速 agent |
 | 生命周期 | `phone_reconnect`（在已配置的手机上重启设备运行器，不换 UDID）、`phone_hold`、`phone_release_owner`、`phone_login`（在 daemon 内用用户自己的密码库登录 app） |
 | Flow | `phone_flow_list`、`phone_flow_info`、`phone_flow_run`、`phone_flow_draft`、`phone_flow_update`、`phone_flow_publish`、`phone_flow_report` |
-| 统计 | `phone_run_start`、`phone_run_end`（精确统计一次任务的调用） |
+| 统计 | `phone_run_start`、`phone_run_end`（精确统计一次任务的调用）、`phone_run_trace`（`trace=true` 启动的那次运行的脱敏动作时间线）、`phone_metrics`（本客户端 owner 的任务性能汇总） |
+| 设备 | `phone_logs`（抓取并读取手机的实时系统日志）、`phone_crashes`（列出崩溃报告，或按 `name` 读一份）、`phone_record`（把手机屏幕录成 Mac 上的 MP4：开始、做任务、停止）、`phone_install_app`（从 Mac 装 `.ipa` / `.app`，或装一个 https 的 `.ipa` 链接）、`phone_set_location`（给需要定位的 app 模拟 GPS）、`phone_app_notes`（读或改某个 bundle id 的持久备注：导航路径和怪癖） |
 
 `phone_elements` 默认把屏外或未绘制的元素合并成摘要，最多列出 5 个标签。传
 `include_hidden: true` 可逐行查看它们，保留原始索引、标识和值，并标注 `hidden`。
@@ -277,20 +343,61 @@ verb 定义在 `~/.iphone-use/intents-registry.json`（从 [`deploy/intents-regi
 
 整个路径中手指保持按下；Flow 草稿会保留路径和停留时间。原有四坐标写法仍可用。
 
-这些工具的返回通常分为两部分：
+这 43 个工具的返回通常分为两部分：
 
 * **文本块**是写给模型看的精简内容：动作工具执行后稳定下来的变化，`phone_elements` 每个元素一行，批次的结论和结束时的屏幕。批次失败时，文本给出失败的那一步、它的错误、`retry_safe` 和结束时的屏幕。
 * **`structuredContent`** 默认是精简版：只保留程序做分支要用的字段（`ok`、`outcome`、`retry_safe`、`error`、`failed_step`、`snapshot` 等），文本放在 `summary` 里。设 `IPHONE_USE_MCP_STRUCTURED=full` 会给出 daemon 的完整 JSON，设 `off` 则不给结构化内容。
 
 默认用精简版，是因为各个客户端交给模型的部分不一样：Claude Code 在调用成功时只把 `structuredContent` 交给模型，Codex CLI 则两部分都交。
 
-有三个工具例外：`phone_status` 和 `phone_capabilities` 直接返回 JSON，`phone_screenshot` 返回图片。
+有三个工具例外：`phone_status` 和 `phone_capabilities` 直接返回 JSON，`phone_screenshot` 返回图片。`phone_screen` 打开的是面板而不是给模型的回答，`phone_screen_frame` 只给那个面板喂帧。
 
 无法确认结果时，返回会带 `outcome: "unknown"` 和 `retry_safe: false`。判断能否重发一律看显式的 `retry_safe` 布尔值，不要看 `outcome`。完整对照表见 [`crates/mcp/README.md`](../crates/mcp/README.md)。
 
 单步动作工具传 `observe: true`，daemon 会在动作之后观察屏幕稳定下来并把变化一起返回（`settle`、`snapshot`、`delta`）。默认关闭，因为这段等待是动作本身不必付的延迟。`settle.reason` 三态：`stable`、`budget_exhausted`（观察预算用尽，动作本身已经发生）、`observation_failed`（读取链路坏了）；`stale: true` 表示返回的树是上一次成功的读取而不是当前屏幕，`sparse: true` 表示空树或纯容器树，这种树两次相同也不算 stable。
 
 收起键盘、卸载、目标配置仍只走 HTTP。完整 schema 见 [`crates/mcp/README.md`](../crates/mcp/README.md)。
+
+在 MCP server 的 `env` 里设 `IPHONE_USE_MCP_TOOLS` 可以缩小模型看到的工具面：`all`（默认）、`core`（去掉六个开发者工具：`phone_logs`、`phone_crashes`、`phone_record`、`phone_install_app`、`phone_set_location`、`phone_app_notes`）、`readonly`（只有标了只读的工具，外加 `phone_flow_draft` 和 `phone_home_layout`），或者用逗号列出工具名（列了 `phone_screen` 会带上 `phone_screen_frame`）。被隐藏的工具既不列出也不能调用；调用会被拒绝并指出这个设置，请求不会到手机。
+
+### 多指长按与 Jev 读取恢复
+
+`phone_run_steps` 和保存的 flow 支持 `kind:"multi_longpress"`：
+
+```json
+{"kind":"multi_longpress","points":[{"x":0.3,"y":0.5},{"x":0.5,"y":0.5},{"x":0.7,"y":0.5}],"duration_ms":1500}
+```
+
+`points` 包含 2–5 个互不重复的归一化坐标，数组长度就是手指数。
+HTTP `/agent/input` 或 `/agent/actions` 使用 `type:"multi_longpress"`。
+时长默认 1000 ms，范围 1–10000 ms；发送前检查全部坐标，失败时不会降级为单指。
+普通 `longpress` 收到 `fingers:3` 会拒绝执行。协议与批处理已有自动化测试，
+具体 App 能否识别这一手势仍需真机验证。
+
+### 双指捏合缩放
+
+照片裁剪、地图这类只能双指缩放的界面用 `kind:"pinch"`（HTTP 用 `type:"pinch"`）：
+
+```json
+{"kind":"pinch","x":0.5,"y":0.5,"scale":0.7}
+```
+
+`scale` 小于 1 是捏小（缩小），大于 1 是张开（放大），范围 0.2–5，不能离 1 太近（差值至少 0.05）。
+`x`/`y` 是中心（默认屏幕中心），`angle` 是两指连线角度（0 为水平），
+`spread` 是两指较大间距占屏幕短边的比例（默认 0.6），`duration_ms` 100–2000（默认 500）。
+手指不会落进屏幕边缘的系统手势区；放不下的捏合在发送前就会拒绝。想缩放更多就重复这一步。
+
+Jev 遇到 HTTP 504 `runner_source_timeout` 时，会按响应中的
+`retry_after_secs` 等待 1–60 秒，仅重试一次读取，让服务端返回有界树。
+不会重放前一步点击。操作后的读取恢复失败时返回 `status:"blocked"`，
+保留 `history` 和 `last_successful_action`，供后续接手核验。
+
+Jev 收到确认未发送的 `element_occluded`，且当前读屏中键盘可见时，会尝试一次
+`DISMISS_KEYBOARD` 并重新读屏。该动作使用独立的 `keyboard_dismiss_only`，只匹配明确的
+“隐藏键盘”按钮，不按 Done、Return 或 Search；没有这种按钮时返回 blocked。
+旧 daemon 会拒绝这个独立动作，不会忽略保护参数后按下 Search。
+它不清空搜索词、不提交，也不绕过遮挡保护。
+键盘仍在或再次遇到遮挡时返回 blocked；动作结果未知时不触发这条自动恢复路径。
 
 ## Flow 与官方 flow 源
 
@@ -338,6 +445,11 @@ IPHONE_USE_TOKEN=… "$MCP" flow run health/export-all-zh-cn --artifacts-dir ./r
 `coverage:unknown` 表示提供端没有确认完整性；足够的确定匹配仍可证明存在，但不能
 证明数量不足。负条件需要新版 Native 完整性标记，所选实例的 Runner 也需更新。
 
+几行里有同名按钮时，用 `within` 限定范围：
+`{"label":"删除","within":{"kind":"Cell","label":"张三"}}` 只匹配这一行里面的按钮。
+如果有多个元素符合 `within`，不会点击，返回 `container_ambiguous`。
+`value_contains` 匹配 value 的一部分，规则和 `label_contains` 相同。
+
 标签有动态部分时，可以用 `label_contains:"下载"`，并与 identifier、kind 等条件
 一起匹配。它是区分大小写的字面子串，长度为 1–1000 个字符；定位字符串不接受 NUL。
 树等待的 `timeout_ms:0` 表示最多用 500ms 做一次观察，不轮询，不做可选探测或读取重试，
@@ -365,6 +477,29 @@ app 更新不会让源悄悄失效：每条 flow 记着它在哪个 app（系统
 agent 不靠记性去查源，而是被推着走：`phone_elements` 直接列出屏幕上这个 app 已安装的 flow；`phone_run_steps` 成功跑完 3 步以上会提示把这段存成 flow；`phone_flow_run` 失败时保留现场，`phone_flow_report` 只需补一句说明。格式背后的调研见 [`docs/scripted-flows-research.html`](scripted-flows-research.html)。
 
 ## 运维
+
+### 第二台手机（命名实例）
+
+一个 daemon 管一台手机。要同时控制另一台 iPhone，给它装一个命名实例，默认安装原样不动：
+
+```bash
+./install.sh --instance lab --udid <UDID>      # UDID 用 xcrun devicectl list devices 查
+iphone-use setup --instance lab                # 这台手机插上时安装器运行的就是它
+```
+
+所有实例共享 `~/Applications/iPhoneUse.app`。更新共享 App 时，只重启之前已加载的消费者并保留启用／暂停状态；任一消费者不健康时回滚共享更新。每个实例有独立状态目录（`~/.iphone-use/instances/lab`，runner 编译产物在它的 `runner-build/` 下；`~/.iphone-use/runner` 的源码各实例共用）、launchd 标签（`com.leeguoo.iphone-use.lab`、`com.leeguoo.iphone-use.runner.lab`）、只监听 loopback 的 daemon、agent token 和端口。端口按名字推导并持久化，安装器会打印，之后可以用 `IPHONE_USE_INSTANCE=lab setup-runner.sh instance-context` 查看。签名（团队、bundle id、App Store Connect key）没有单独设置时继承默认实例的 runner supervisor。已被别的实例管着的手机，或者别的实例占着的端口，在改动任何东西之前就会被拒绝。agent 用 `IPHONE_USE_URL=http://127.0.0.1:<端口>` 加这个实例的 `IPHONE_USE_AGENT_TOKEN`（在 `~/Library/LaunchAgents/com.leeguoo.iphone-use.lab.plist` 里）指向它。只卸这一个实例用 `uninstall.sh --instance lab`；还有命名实例在，默认卸载会拒绝。
+
+**几台手机共用一个域名。** 给每个命名实例一个路径：`IPHONE_USE_BASE_PATH=/lab`（运行 `./install.sh --instance lab` 时设置；重装会保留；路径里某一段和 daemon 自己的路由重名，比如 `/agent` 或 `/ix/phone`，会被忽略）。daemon 之后把页面放在 `/lab` 下（`/lab/phone`、`/lab/login`），会话 cookie 只限这个路径，不带前缀的页面请求会转到这里。API 仍在不带前缀的路径上，所以 MCP、iOS App 和只知道端口的局域网客户端照常工作。在隧道里按路径分流，路径原样传过去：
+
+```yaml
+ingress:
+  - hostname: phone.example.com
+    path: ^/lab(/|$)
+    service: http://127.0.0.1:<lab 端口>
+  - hostname: phone.example.com
+    service: http://127.0.0.1:44321        # 默认实例仍在 /
+  - service: http_status:404
+```
 
 ### 模拟器（预览）
 
@@ -409,7 +544,7 @@ claude mcp add iphone-sim -e IPHONE_USE_INSTANCE=sim -- iphone-use-mcp   # 只�
 
 `/agent/status` 是唯一事实来源。`recovery_owner` 在托管 loopback runner 下是 `daemon`，首次接入尚未持久化目标时是 `unconfigured`，不托管的端点是 `external`。启动 runner 之前，daemon 会先问手机是否锁屏：锁着的手机在连接后几秒内就显示 `setup_blocked_on:"locked"`（以前要等 Xcode 约 70 秒超时），连续两次读到解锁才启动。仍然因锁屏失败的，从 5 秒到 1 分钟安静重试；其他失败从 5 秒退避到 5 分钟；一次成功恢复清零两种退避。交互式 setup 最多等 5 分钟解锁。
 
-在 iPhone 17 Pro Max（iOS 27）上实测：手机解锁时冷连接 13–22 秒可操作；锁着时约 4 秒提示解锁，解锁后约 14 秒可操作；按编号点击并等画面稳定（`?return=delta`）约 4 秒。`POST /agent/mode {"mode":"agent"}`（MCP 里是 `phone_reconnect`）只重启一次已配置的目标，不要循环调；先读 `hint` 和 `setup_blocked_on`（`warp|proxy|usb|trust|ddi|account|automation_mode_disabled|xcode_too_old|ios_too_old|ddi_needs_reboot|legacy_needs_usb|locked`）。iOS 15 和 16 的手机不用升级系统：Xcode 26 起根本看不到这类手机，setup 会走自己的旧系统路径——为通用 iOS 设备构建 runner、换上自带的测试宿主、用 App Store Connect API 注册手机并生成开发描述文件、下载对应版本的开发者磁盘映像（doronz88/DeveloperDiskImage，固定版本并校验 sha256，缓存在 `~/.iphone-use/ddi/`，只下载不分发），再用随 iphone-use 一起发布的 `iphone-use-legacy-launch`（crates/legacy-launch，基于 MIT 许可的 idevice）挂载映像、安装并启动 runner。runner 的寿命等于启动它的 testmanagerd 会话；只要手机的 lockdownd 能通过局域网地址连上（第一次插线时 setup 会打开 Wi-Fi 调试连接，地址取自 runner、上次记录或 Bonjour），setup 就通过 Wi-Fi 启动，之后可以拔线，空闲释放后再启动也走 Wi-Fi；否则走 USB，拔线 runner 就停。通过 Wi-Fi 启动是 `IPU_RUNNER_TRANSPORT=auto`（默认）对这类手机的含义，`usb` 则只用数据线。拔线后要控制它只能走局域网：iOS 15/16 没有 CoreDevice 隧道，usbmuxd 的 Wi-Fi 通道也到不了 runner 的端口（实测拔线后 runner 仍在局域网地址上应答，转发却连不上）。runner 只接受用本次启动的令牌签名的请求，setup 确认它拒绝未签名请求（未签名的 `/status` 得到 401）后，默认就打开这条局域网转发；还不支持签名的旧 runner 仍需 `IPU_RUNNER_ALLOW_LAN=1`。这条路有签名但不加密：能看到这段 Wi-Fi 流量的人能看到屏幕，但操作不了手机；`/agent/status` 里 `legacy_ios.unplug_ok` 表示能否拔线。这需要付费开发者账号的 App Store Connect API 密钥（`IPU_RUNNER_ASC_KEY_PATH`、`IPU_RUNNER_ASC_KEY_ID`、`IPU_RUNNER_ASC_ISSUER_ID`），没有密钥或系统是 iOS 14 及更早时报 `ios_too_old`。`ddi_needs_reboot` 表示手机上残留了旧的磁盘映像（重新挂载后所有开发者服务仍然 `InvalidService`），重启一次手机即可；`legacy_needs_usb` 表示手机既没插线、Wi-Fi 也连不到，插一次线并解锁。`automation_mode_disabled` 表示手机已解锁但 iOS 未开启 UI 自动化：在手机上打开“设置 › 开发者 › 启用 UI 自动化”，并在解锁状态下确认密码或“允许自动化”提示。
+在 iPhone 17 Pro Max（iOS 27）上实测：手机解锁时冷连接 13–22 秒可操作；锁着时约 4 秒提示解锁，解锁后约 14 秒可操作；按编号点击并等画面稳定（`?return=delta`）约 4 秒。`POST /agent/mode {"mode":"agent"}`（MCP 里是 `phone_reconnect`）只重启一次已配置的目标，不要循环调；先读 `hint` 和 `setup_blocked_on`（`warp|proxy|usb|trust|ddi|account|automation_mode_disabled|xcode_too_old|ios_too_old|ddi_needs_reboot|legacy_needs_usb|locked`）。iOS 15 和 16 的手机不用升级系统：Xcode 26 起根本看不到这类手机，setup 会走自己的旧系统路径——为通用 iOS 设备构建 runner、换上自带的测试宿主、用 App Store Connect API 注册手机并生成开发描述文件、下载对应版本的开发者磁盘映像（doronz88/DeveloperDiskImage，固定版本并校验 sha256，缓存在 `~/.iphone-use/ddi/`，只下载不分发），再用随 iphone-use 一起发布的 `iphone-use-legacy-launch`（crates/legacy-launch，基于 MIT 许可的 idevice）挂载映像、安装并启动 runner。runner 的寿命等于启动它的 testmanagerd 会话；只要手机的 lockdownd 能通过局域网地址连上（第一次插线时 setup 会打开 Wi-Fi 调试连接，地址取自 runner、上次记录或 Bonjour），setup 就通过 Wi-Fi 启动，之后可以拔线，空闲释放后再启动也走 Wi-Fi；否则走 USB，拔线 runner 就停。通过 Wi-Fi 启动是 `IPU_RUNNER_TRANSPORT=auto`（默认）对这类手机的含义，`usb` 则只用数据线。拔线后要控制它只能走局域网：iOS 15/16 没有 CoreDevice 隧道，usbmuxd 的 Wi-Fi 通道也到不了 runner 的端口（实测拔线后 runner 仍在局域网地址上应答，转发却连不上）。runner 只接受用本次启动的令牌签名的请求，setup 确认它拒绝未签名请求（未签名的 `/status` 得到 401）后，默认就打开这条局域网转发；还不支持签名的旧 runner 仍需 `IPU_RUNNER_ALLOW_LAN=1`。这条路有签名但不加密：能看到这段 Wi-Fi 流量的人能看到屏幕，但操作不了手机；`/agent/status` 里 `legacy_ios.unplug_ok` 表示能否拔线，`legacy_ios.wifi_off_ok` 表示能否关 Wi-Fi。启动 runner 用的那条路断了（走 Wi-Fi 启动后关了 Wi-Fi，或走线启动后拔了线），而另一条路还通时，runner 会随之结束，监管进程约 15 秒内从另一条路重新启动它，不当作有人在手机上结束会话。这需要付费开发者账号的 App Store Connect API 密钥（`IPU_RUNNER_ASC_KEY_PATH`、`IPU_RUNNER_ASC_KEY_ID`、`IPU_RUNNER_ASC_ISSUER_ID`），没有密钥或系统是 iOS 14 及更早时报 `ios_too_old`。`ddi_needs_reboot` 表示手机上残留了旧的磁盘映像（重新挂载后所有开发者服务仍然 `InvalidService`），重启一次手机即可；`legacy_needs_usb` 表示手机既没插线、Wi-Fi 也连不到，插一次线并解锁。`automation_mode_disabled` 表示手机已解锁但 iOS 未开启 UI 自动化：在手机上打开“设置 › 开发者 › 启用 UI 自动化”，并在解锁状态下确认密码或“允许自动化”提示。
 
 **谁有权结束一次重连。** 一次启动归发起它的任务所有，只有这个所有者能结束它。每次开始都会生成一个代次，所以迟到的任务无法结束接替它的那一轮；`GET /agent/status` 也永远不会结束重连——读状态会刷新健康缓存，但不移动生命周期。一次等待只以一个原因结束：手机可驱动了、锁屏了、setup 报出了前置阻塞、预算用尽、或被另一轮接管，每种都有日志。整个等待受预算约束：探针由绝对截止时间掐断而不是它自己的上限，超过截止时间才返回的证据一律丢弃，被取消的等待（进程关闭、future 被 drop）会释放自己那一轮而不是把 `reconnecting` 永久留下。启动之前缓存的证据，永远不算作这次启动已完成的证明。
 
@@ -419,36 +554,106 @@ claude mcp add iphone-sim -e IPHONE_USE_INSTANCE=sim -- iphone-use-mcp   # 只�
 iphone-use upgrade --check    # 只检查；安装固定版本前须独立审查来源和安装器
 ```
 
-安装器把 release tag 解析成一个确定的 commit，helper 和 skill 都钉在上面；daemon app 取对应 Release asset 并校验 SHA-256；先把 skill 安装到 `~/.agents/skills/iphone-use`、逐字节校验落盘内容和 Claude Code 发现链接，再替换 daemon。skill 失败中止升级；之后 daemon 失败则恢复旧 skill。`IPHONE_USE_SKIP_SKILL=1` 保留现有 skill，这是降级安装，安装器不保证新 daemon 和旧 skill 兼容。已有的配置（`IPHONE_USE_RUNNER_URL`、密码、token、UDID）原样保留。`IPHONE_USE_NO_UPDATE_CHECK=1`（或 `IPHONE_USE_NO_UPDATE_CHECK=1` / `USE_NO_UPDATE_CHECK=1`）关掉每日检查。
+daemon 和 runner 源码的网络安装已禁用。先通过独立渠道核对并导入信任根，再用 `iphone-use release verify` 验证完整本地签名发布包，最后执行 `iphone-use release install --confirm`。SHA-256 sidecar 只验证归档完整性，不能代替该信任根。本地安装先把 skill 安装到 `~/.agents/skills/iphone-use`、逐字节校验落盘内容和 Claude Code 发现链接，再替换 daemon；skill 失败中止升级，之后 daemon 失败则恢复旧 skill。`IPHONE_USE_SKIP_SKILL=1` 保留现有 skill，这是降级安装，安装器不保证新 daemon 和旧 skill 兼容。已有配置（`IPHONE_USE_RUNNER_URL`、密码、token、UDID）原样保留。升级不排队运行脱离安装事务的 Runner 后台构建；构建由显式 setup 管理。`IPHONE_USE_NO_UPDATE_CHECK=1`（或 `USE_NO_UPDATE_CHECK=1` / `USE_NO_AUTOUPDATE=1`）关掉每日版本检查。
 
 安装时保留有效的现有签名，签名无效就用不动 keychain 的 ad-hoc 签名补上；daemon 不持有任何 macOS 授权，换签名不会让什么失效。
 
+### 命令行
+
+除了 `setup`、`doctor`、`status`、`try`、`login`、`upgrade`、`remote`、`setup-app`，`iphone-use` 还有：
+
+| 命令 | 作用 |
+|---|---|
+| `iphone-use files receive\|status\|stop\|result` | 接收用户在手机上明确“存储到文件”进 runner 收件箱的文件；保存完成后再运行 `receive`。需要 Xcode 的 CoreDevice 工具。 |
+| `iphone-use home-layout backup [文件]`、`apply <文件>`、`restore [文件]` | 备份或替换主屏幕布局（icon state plist）；`restore` 不给文件就用最新的自动备份，每次写入先备份被替换的布局，`--dry-run` 只打印预览。需要 `IPHONE_USE_UDID`。 |
+| `iphone-use metrics [--owner <id>] [--json]` | 按运行统计任务指标：HTTP 调用数（不是模型轮次）、批次、观察到的动作、失败和 p50/p95。 |
+| `iphone-use test <suite> …` | 在手机上跑一个 YAML/JSON 测试套件（setup，再逐个 case 跑步骤和断言）；退出码 0 全过，1 有 case 失败，2 套件不合法或手机不能驱动。参数同 `iphone-use-mcp test`，见 [`testing.zh-CN.md`](testing.zh-CN.md)。 |
+| `iphone-use schedule add\|list\|runs\|run\|enable\|disable\|rm …` | 定时跑 flow 和测试套件，是 `/agent/schedules` 的命令行（[参考](agent-reference.md#http-api)）。 |
+| `iphone-use device info\|ddi\|runner-status --udid <UDID> [--port 8100]` | 直接通过 usbmuxd 读手机：名称和 iOS 版本、开发者磁盘映像是否挂载、runner 在设备端口上的 `/status`（还没人应答时退出码 1）。 |
+
+`metrics`、`test`、`schedule` 都接受 `--instance <名字>` 指定第二台手机（默认 `IPHONE_USE_INSTANCE`）。
+
 ### 配置
 
-早期版本把这些变量叫 `PHONE_REMOTE_*`。旧名字仍然有效，环境变量和已安装的 LaunchAgent plist 里都认；两个都设了以 `IPHONE_USE_*` 为准，下一次运行 `install.sh` 会改写成新名字。
+早期版本把这些变量叫 `PHONE_REMOTE_*`。旧名字仍然有效，环境变量和已安装的 LaunchAgent plist 里都认；两个都设了以 `IPHONE_USE_*` 为准，下一次运行 `install.sh` 会改写成新名字。`IPHONE_USE_INTERNAL_TEST_*` 是测试用的，不列。
+
+**daemon**（LaunchAgent plist 的 `EnvironmentVariables`，或 `iphone-use serve` 的环境）：
 
 | 环境变量 | 默认 | 用途 |
 |---|---|---|
 | `IPHONE_USE_HOST` / `IPHONE_USE_PORT` | `127.0.0.1` / `44321` | 监听地址和端口（局域网用 `0.0.0.0`，此时必须设密码）。 |
+| `IPHONE_USE_BASE_PATH` | 无 | 把页面放在一个路径前缀下（`/lab`），几个 daemon 共用一个域名；见[第二台手机](#第二台手机命名实例)。API 不带前缀。 |
 | `IPHONE_USE_PASSWORD` | 无 | 浏览器登录密码；没设 agent token 时兼作 bearer。 |
 | `IPHONE_USE_AGENT_TOKEN` | 无 | 专用 agent bearer。设了以后是**唯一**接受的 bearer。 |
+| `IPHONE_USE_SESSION_TTL` | `28800`（8 小时） | 浏览器会话 cookie 的存活时间。`0` 或非法值回到默认，没有“永不过期”。 |
 | `IPHONE_USE_UDID` | 安装器识别并持久化 | 托管 runner 和破坏性命令使用的 canonical iPhone。请求不能临时换机，要改就改部署并重启。setup 时传同值 `IPU_RUNNER_UDID`。 |
-| `IPHONE_USE_RUNNER_URL` / `IPHONE_USE_RUNNER_MJPEG_URL` | `http://127.0.0.1:8100` / `:9100` | runner 控制和 MJPEG 的 loopback。不可达时控制请求直接失败。 |
+| `IPHONE_USE_BACKEND` | `direct` | setup 写入。`direct` 通过设备 runner 控制手机，也是唯一的后端；`mirror`（iPhone 镜像，v0.9 已移除）会被拒绝并提示，改走 runner。 |
+| `IPHONE_USE_SIMULATOR` | 未设 | 这个 daemon 控制的模拟器（预览；`simulator start` 设置）。设备服务改走 `simctl`，见[模拟器](#模拟器预览)。 |
+| `IPHONE_USE_RUNNER_URL` / `IPHONE_USE_RUNNER_MJPEG_URL` | `http://127.0.0.1:8100` / `:9100` | runner 控制和 MJPEG 的 loopback。不可达时控制请求直接失败。外部 runner 要么两个都设，要么都不设；安装器不接受远程控制地址配 loopback 视频地址。 |
 | `IPHONE_USE_RUNNER_MANAGED` | loopback 端点默认开 | daemon 是否负责 runner supervisor / 中继的生命周期。 |
 | `IPHONE_USE_PREWARM` | 开 | `0` 关闭预热。`IPHONE_USE_PREWARM_RECENT_SECS`（默认 `3600`）是多久内用过才预热，`IPHONE_USE_PREWARM_INTERVAL_SECS`（默认 `600`）限制每种触发的频率。 |
 | `IPHONE_USE_IDLE_RELEASE_SECS` | `300` | 空闲多少秒后停 runner 并停放 supervisor，下一次 agent 请求再拉起；`0` 表示常驻，代价是 iOS 每杀一次 runner 就弹一次密码。 |
+| `IPHONE_USE_IDLE_RELEASE` | 未设 | `force` 让下次启动需要人介入的手机（有锁屏密码、或不能走 Wi‑Fi 启动）空闲时也释放 runner；见生命周期一节的 `keep_runner_alive`。 |
 | `IPHONE_USE_KEEP_AWAKE_SECS` | `120` | 有人在操作手机时、以及最后一次请求之后这么多秒内，不让手机自动锁屏（hold、实时画面、owner 租约期间也一样）。runner 每 10 秒按一下 iOS 不响应的 F13 键，已锁屏的手机不碰。`0` 关闭。 |
 | `IPHONE_USE_OWNER_LEASE_SECS` | `300` | `X-Phone-Owner` 租约在没有请求刷新时的存活时间。 |
+| `IPHONE_USE_AUTO_FOCUS` | 开 | `0` 关掉自动勿扰：装了 `focus_on` / `focus_off` 意图后，agent 会话的第一个控制请求会在安静时刻打开勿扰（不碰用户自己选的专注模式），交还手机时关掉。 |
+| `IPHONE_USE_SOURCE_MAX_NODES` | `1000` | 节点数超过这个值的读树保持“精简”（不带 `isVisible`）。只是 daemon 侧的阈值；runner 自己把每次读树限制在 5000 个节点、64 层。 |
+| `IPHONE_USE_IMAGE_BUDGET_BYTES` | `3500000` | `/agent/elements` 附带截图（控件树不可用时的视觉回退）时的体积上限：图片按 1200、800、500 px 依次尝试，直到整个 JSON 低于客户端常见的 4 MB 读取上限，文字不会被图片挤掉。 |
+| `IPHONE_USE_H264_PASSTHROUGH` | 开 | `0` 让 runner 的 H.264 一律在 Mac 上重新编码，不直接透传手机的码流。 |
+| `IPHONE_USE_RUNNER_SNAPSHOT_MAX_DEPTH` | runner 默认 64 | 只对外部 WebDriverAgent 生效；设备 runner 自己限制读树（深度阶梯、5000 个节点）。 |
+| `IPHONE_USE_RUNNER_SNAPSHOT_TIMEOUT_S` | — | 同上，只对 WebDriverAgent 生效。 |
+| `IPHONE_USE_ELEMENTS_AFFORDANCES` | 关 | `1` 给 `/agent/elements` 的行加稀疏的 `actions`、`selected`、`min` / `max`。 |
+| `IPHONE_USE_ELEMENTS_TRAITS` | 关 | `1` 再输出原始的辅助功能 trait 名。 |
+| `IPHONE_USE_FLOWS_DIR` | `~/.iphone-use/flows` | daemon、`iphone-use-mcp` 和定时任务共用的本地 flow 存储（权限 0700）。 |
+| `IPHONE_USE_FLOWS_REPO` | `leeguooooo/iphone-use-flows` | `flow publish` 开 PR、`flow report` 提 issue 的那个源（`owner/name`，都走 `gh`）。 |
+| `IPHONE_USE_NO_UPDATE_CHECK` | 关 | 跳过每日 release 检查。 |
+| `IPHONE_USE_TELEMETRY` | 这个构建里关 | 匿名用量遥测没有配置项目 token（`IPHONE_USE_TELEMETRY_TOKEN`）时什么都不发；`0` / `false` / `off` / `no` 或 `DO_NOT_TRACK=1` 一律关闭。见 [`telemetry.md`](telemetry.md)。 |
+| `IPHONE_USE_TAILNET_BIN` / `IPHONE_USE_CLOUDFLARED` | `iphone-use` 旁边 / PATH，再找 Homebrew | 远程访问的两个 helper（见“在任意网络远程控制”）。它们的设置不在环境变量里，而在 `iphone-use remote` 写的 `~/.iphone-use/remote/remote.json`。 |
+
+**setup 和设备 runner**（`iphone-use setup`、`~/.iphone-use/setup-runner.sh`；supervisor plist 会记住重连和升级需要的那些）：
+
+| 环境变量 | 默认 | 用途 |
+|---|---|---|
+| `IPU_RUNNER_UDID` | 唯一那台 USB iPhone | 给哪台手机做 setup；插了几台时必填。和 `IPHONE_USE_UDID` 同值。 |
+| `IPU_RUNNER_TEAM_ID` | Xcode 上次选的团队 | 给 runner 签名的 Apple 开发团队。命名实例继承默认实例的。 |
+| `IPU_RUNNER_BUNDLE_ID` | 由团队 id 推导 | runner 的 bundle id。 |
+| `IPU_RUNNER_ASC_KEY_PATH` / `IPU_RUNNER_ASC_KEY_ID` / `IPU_RUNNER_ASC_ISSUER_ID` | 无 | App Store Connect API key（`.p8` 绝对路径、key id、issuer id，三个都要），不登录 Xcode 账号也能签。iOS 15/16 的手机必须用它。 |
+| `IPU_RUNNER_PORT` / `MJPEG_PORT` | `8100` / `9100`（命名实例按名字推导） | Mac 侧 runner 控制和视频的中继端口，两个不能相同。 |
+| `IPU_RUNNER_TRANSPORT` | `auto` | `auto`：没插线时走 CoreDevice 加密的 Wi‑Fi 隧道（有线优先）；`usb` 必须插线。 |
+| `IPU_RUNNER_ALLOW_LAN` | 关 | `1` 额外开一条到手机地址的明文局域网中继，只适合可信的隔离网络。不影响选哪台手机。 |
+| `IPU_RUNNER_EXIT_NOTICE` | `auto` | runner 能否在手机上显示退出提示：`auto` 只用已有的通知权限，`1` 主动申请，`0` 不显示。 |
+| `IPU_RUNNER_KEEPALIVE` | supervisor plist 设置 | `1` 标记 launchd 运行的那份 setup 脚本，由它保持 runner 存活。不用手动设。 |
 | `IPU_RUNNER_SRC` | `~/.iphone-use/runner` | setup 编译的设备 runner 源码（仓库里的 `scripts/setup-runner.sh` 用仓库自己的 `runner/`）。只有不是默认值时才持久化。 |
 | `IPU_RUNNER_REBUILD` | 关 | `1` 让下一次 setup 忽略记录的 runner 产物、重新编译。 |
 | `IPU_EMBED` | 开 | `0` 编译不带手机端 daemon 的设备 runner。会写进 supervisor。 |
 | `IPU_EMBED_LIB` | `~/.iphone-use/runner/embed/libipu_embed.a` | setup 链接进 runner 的手机端 daemon 库（绝对路径）。仓库里用 `scripts/build-ios-embed.sh` 现编；都找不到就编普通 runner。会写进 supervisor。 |
 | `IPU_DAEMON_HOST` | `127.0.0.1` | runner 里的 daemon 在手机上监听的地址；`0.0.0.0` 让别的设备也能通过它操作这台手机（仍要 token）。会写进 supervisor。 |
-| `IPHONE_USE_RUNNER_SNAPSHOT_MAX_DEPTH` | runner 默认 64 | 只对外部 WebDriverAgent 生效；设备 runner 自己限制读树（深度阶梯、5000 个节点）。 |
-| `IPHONE_USE_RUNNER_SNAPSHOT_TIMEOUT_S` | — | 同上，只对 WebDriverAgent 生效。 |
-| `IPHONE_USE_ELEMENTS_AFFORDANCES` | 关 | `1` 给 `/agent/elements` 的行加稀疏的 `actions`、`selected`、`min` / `max`。 |
-| `IPHONE_USE_ELEMENTS_TRAITS` | 关 | `1` 再输出原始的辅助功能 trait 名。 |
-| `IPHONE_USE_NO_UPDATE_CHECK` | 关 | 跳过每日 release 检查。 |
+| `IPHONE_USE_XCODE` | 当前选中的 Xcode | 这台手机专用的 `Xcode.app`（`iphone-use setup --xcode`），给 iOS 版本需要另一个 Xcode 的手机用。 |
+| `IPHONE_USE_LEGACY_LAUNCH` | 二进制旁边，再找已安装的 app | 在 iOS 15/16 上启动 runner 的 `iphone-use-legacy-launch` helper。 |
+| `IPHONE_USE_DDI_BASE_URL` | Apple 的 | iOS 15/16 开发者磁盘映像的 `https://` 镜像地址。 |
+| `IPHONE_USE_APP_SRC` | 本版本的 `iphone-use-app.tar.gz` | `iphone-use setup-app` 改从这个检出编译原生 iOS App；见[安装 App](#安装-app)。 |
+
+**安装器和升级检查**（`install.sh`、仅通知的定时版本检查）：
+
+| 环境变量 | 默认 | 用途 |
+|---|---|---|
+| `IPHONE_USE_NO_SETUP` | 关 | `1`（或 `--no-setup`）让首次安装跳过手机那一步；升级从不跑它。 |
+| `IPHONE_USE_SKIP_SKILL` | 关 | `1` 不动 agent skill（降级安装，不保证兼容）。 |
+| `IPHONE_USE_AUTO_UPDATE` | 关 | 旧配置；安装器始终停用执行型升级，`1` 不能启用它，见[升级](#升级)。 |
+| `IPHONE_USE_AUTO_UPDATE_JOB` | 未设置 | 旧安装事务标记；禁用后续任务调度但不中断当前安装事务，不能授权执行下载代码。 |
+
+**MCP server 和命令行**（客户端给 `iphone-use-mcp` 的 `env`，或 shell）：
+
+| 环境变量 | 默认 | 用途 |
+|---|---|---|
+| `IPHONE_USE_URL` | 从 LaunchAgent 读 | 要连的 daemon（`http://127.0.0.1:44321`；命名实例用它的端口）。 |
+| `IPHONE_USE_TOKEN` | 从 LaunchAgent 读 | agent bearer（`IPHONE_USE_AGENT_TOKEN` 的值）。 |
+| `IPHONE_USE_INSTANCE` | `default` | 命令行和 MCP server 指向哪个 daemon / 手机（命令行用 `--instance`）。 |
+| `IPHONE_USE_OWNER` | `mcp-<pid>` | MCP server 和 `flow run` 发送的 `X-Phone-Owner`；owner 租约按这个值区分。 |
+| `IPHONE_USE_MCP_TOOLS` | `all` | MCP server 列出并接受哪些工具：`core`（不含开发者工具）、`readonly`，或逗号列表；见 [MCP server](#mcp-server)。 |
+| `IPHONE_USE_MCP_STRUCTURED` | 精简 | `full` 把 daemon 的完整 JSON 作为 `structuredContent` 返回，`off` 不返回。 |
+| `IPHONE_USE_MCP_PREWARM` | 关 | `1` 让 MCP server 启动时请 daemon 预热 runner；默认关，发现工具和闲聊不会吵醒手机。 |
+| `IPHONE_USE_MCP_TOKEN` | 无 | `iphone-use-mcp --listen` 时 HTTP 客户端必须带的 bearer；监听非 loopback 地址时必填。 |
 
 ## 安全
 
@@ -457,7 +662,7 @@ daemon 把手机的实时控制放到了网络上，它的 URL 和密码要当�
 - 密码 / cookie / bearer 保护 `44321`。手机上 runner 的 `8100` 和 `9100` 监听所有网卡，但不带本次启动令牌签名的请求一律 401、不做任何事：签名是 HMAC-SHA256，覆盖方法、路径、请求体、时间戳和一次性 nonce。令牌只存在 Mac 上（状态目录里的 `runner-token`，权限 0600）和 runner 的测试环境里，从不在网络上传输，所以截获的请求既不能重放也不能篡改。没拿到令牌就启动的 runner 拒绝一切请求。
 - 签名不等于加密。USB 和 CoreDevice 隧道只通到这台 Mac；iOS 15/16 的局域网转发和 `IPU_RUNNER_ALLOW_LAN=1` 都是明文 HTTP，截图、元素树、视频对能看到这段 Wi-Fi 流量的人可见。能读你这个用户文件的人也能读到令牌。
 - **Wi-Fi**：usbmuxd 对 Wi-Fi 手机的网络连接只能到 lockdownd，到不了 runner 的端口，所以 `iphone-use relay` 改走 CoreDevice 的隧道（`devicectl list devices` 里 `tunnelState` 为 `connected` 时的 `tunnelIPAddress`）。这条隧道是加密的、只有这台 Mac 能走，比局域网 `socat`（`IPU_RUNNER_ALLOW_LAN=1`）安全，所以默认就开：已配对、没插线但隧道在线的手机，setup 和重新拉起都直接走隧道（`IPU_RUNNER_TRANSPORT=auto`；没设 `IPU_RUNNER_UDID` 又没插线时，只在恰好一台手机有隧道时选它，多台就拒绝猜）。插着线时仍然走 USB；隧道上一次点击约 330–380 ms，USB 约 280 ms。状态里 `transport` 显示 `wifi-tunnel`。`IPU_RUNNER_TRANSPORT=usb` 恢复「setup 必须插线」的旧规则。`IPU_RUNNER_ALLOW_LAN=1` 是另一个独立的、不安全的开关，只管明文局域网中继（`transport` 为 `wifi`）；plist 里写着 `IPU_RUNNER_ALLOW_LAN=0` 的老安装升级后会走隧道，但不会因此打开局域网中继。不少手机在 Wi-Fi 下也能重新启动 runner（iOS 27.0 的 iPhone 17 Pro Max 几秒就起来）；但有的 iOS 不允许通过 Wi-Fi 启动 UI 自动化（`wifi_automation_refused`，在 iOS 27.2 beta 的 iPhone 14 上遇到：没有密码提示，「启用 UI 自动化」已打开，Xcode 27.0 和 27.2 beta 都一样，手机上没有能点的选项）。这种手机插一次线启动，之后拔掉可以一直用 Wi-Fi，直到设备服务重启（比如手机重启）时再插一次。为此 setup 会在实例目录留下 `wifi-start-refused` 标记（下次在 Wi-Fi 下启动成功就删掉），标记存在且手机走 Wi-Fi 隧道时，空闲释放不再停 runner，状态里 `wifi_start_refused` 为 true；代价是空闲时手机一直处于自动化状态。走 USB 时照常空闲释放。
-- 从局域网外访问时，经由带鉴权的 HTTPS 反向代理，或可信的 VPN / 隧道（比如 Tailscale）连到 `44321`，绝不要把 runner 的端口暴露出去。daemon 只提供明文 HTTP，识别 `X-Forwarded-Proto`，session cookie 是 `HttpOnly` + `SameSite=Lax`。
+- 从局域网外访问时用 `iphone-use remote`（见[在任意网络远程控制](#在任意网络远程控制tailscale--cloudflare-tunnel)），或者你自己的带鉴权 HTTPS 反向代理、VPN，绝不要把 runner 的端口暴露出去。daemon 只提供明文 HTTP，识别 `X-Forwarded-Proto`，session cookie 是 `HttpOnly` + `SameSite=Lax`（经 HTTPS 时带 `Secure`）。quick tunnel 的地址是公开的，知道地址的人都能打开登录页，所以密码要够强，不用时关掉（`iphone-use remote cloudflare off`）。
 - owner 租约（`X-Phone-Owner`）是协作会话之间的协调机制，不是安全边界。
 - 开放访问期间不要停在支付、私聊或 2FA 画面。不用时停掉 LaunchAgent。
 
@@ -547,6 +752,15 @@ IPHONE_USE_HOST=0.0.0.0 IPHONE_USE_PASSWORD=secret ./target/release/iphone-use s
 6. 观察到 `releasing → released → reconnecting → ready`，并覆盖锁屏 / 解锁、USB 重连、Mac 重启、runner 重签重装，多设备 Mac 上目标不串。
 7. 在隔离网络里记录手机 IP 是否暴露无鉴权的 `8100/9100`。
 
+## 其他文档
+
+- [`agent-reference.md`](agent-reference.md)（英文）：给 agent 看的参考，也在 `/agent/reference` 提供：状态、HTTP API、动作、flow。
+- [`agent-task.md`](agent-task.md)（英文）：`/agent/task`，把一个目标整个交给 daemon，在 Mac 或手机上跑。
+- [`testing.zh-CN.md`](testing.zh-CN.md)：可重复运行的测试套件（`iphone-use test`）。
+- [`telemetry.md`](telemetry.md)（英文）和 [`privacy.zh-CN.md`](privacy.zh-CN.md)：哪些数据离开 Mac，怎么关。
+- [`security/`](security/centralized-scan-review.md)（英文）：2026-10-17 插件目录扫描的复核和由此做的改动。
+- 历史记录，不再维护：[`measurements/`](measurements/agent-loop-ab-2026-10-07/README.md)（单次调用 vs 一个批次，2026-10-07）、[`promo/`](promo/README.md)（宣传片，用 v0.17.14 录制）、[`discoverability/`](discoverability/README.md)（搜索和 AI 发现的笔记）。
+
 ## 反馈
 
 碰到问题请[开 issue](https://github.com/leeguooooo/iphone-use/issues)。也欢迎 AI agent 来提：随包的 skill 让它在 API 误导自己时（经用户同意）提结构化 issue，flow 的问题则提到[官方源](https://github.com/leeguooooo/iphone-use-flows/issues)。
@@ -555,30 +769,39 @@ IPHONE_USE_HOST=0.0.0.0 IPHONE_USE_PASSWORD=secret ./target/release/iphone-use s
 
 [PolyForm Shield 1.0.0](../LICENSE)。本项目采用源码可见许可，允许符合条款的非竞争用途、修改和分发；禁止使用本软件提供竞争产品或服务，包括免费竞品。详见[许可范围与第三方声明](../LICENSING.md)。
 
+## 通过互联网回连 Mac（实验性）
 
-### 多指长按与 Jev 读取恢复
+同一个已签名的 Runner 支持 USB、局域网直连和外出时手动回连。使用带内嵌守护进程的 Runner，把同版本的 `iphone-use` 与 `iphone-use-mcp` 放在同一目录。Mac 需要保持唤醒，无需 VPS。
 
-`phone_run_steps` 和保存的 flow 支持 `kind:"multi_longpress"`：
+1. 使用自己控制且支持 WebSocket 的稳定 HTTPS 域名，避免使用可能被重新分配的临时隧道名。只把 `/t/<32 位小写十六进制字符>` 转到 `http://127.0.0.1:44430`。终止 TLS 的服务可以看到流量、插入操作、伪造响应，也可能在手机退出后继续维持与 Mac 的连接。只使用可信服务，在入口限制升级请求频率并关闭敏感日志。切勿公开本地控制端口 44431。
+2. 手机解锁并通过 Apple 设备服务连接后，退出运行中的 Runner。使用独立实例和已安装测试包的完整标识符。
 
-```json
-{"kind":"multi_longpress","points":[{"x":0.3,"y":0.5},{"x":0.5,"y":0.5},{"x":0.7,"y":0.5}],"duration_ms":1500}
+```sh
+iphone-use remote --instance remote-mac connect-back pair --url https://phone.example.org --device "$UDID" --bundle-id "$RUNNER_BUNDLE_ID"
+iphone-use remote --instance remote-mac connect-back serve
 ```
 
-`points` 包含 2–5 个互不重复的归一化坐标，数组长度就是手指数。
-HTTP `/agent/input` 或 `/agent/actions` 使用 `type:"multi_longpress"`。
-时长默认 1000 ms，范围 1–10000 ms；发送前检查全部坐标，失败时不会降级为单指。
-普通 `longpress` 收到 `fingers:3` 会拒绝执行。协议与批处理已有自动化测试，
-具体 App 能否识别这一手势仍需真机验证。
+3. 保持接收端运行。在解锁的手机上点开 Runner，按提示允许联网。将下面命令配置为 MCP 客户端的 stdio 服务。
 
-Jev 遇到 HTTP 504 `runner_source_timeout` 时，会按响应中的
-`retry_after_secs` 等待 1–60 秒，仅重试一次读取，让服务端返回有界树。
-不会重放前一步点击。操作后的读取恢复失败时返回 `status:"blocked"`，
-保留 `history` 和 `last_successful_action`，供后续接手核验。
+```sh
+iphone-use remote --instance remote-mac connect-back mcp
+```
 
+先用 `phone_status` 检查 `drivable`，再读屏。断线时先检查操作结果，接收端不会重放动作。响应中途截断时，操作结果仍不确定，需要读回确认。接收端支持最多 32 MiB 的有限响应。多段视频流、异常帧或超大响应只取消对应请求。操作超时由调用端决定。
 
-Jev 收到确认未发送的 `element_occluded`，且当前读屏中键盘可见时，会尝试一次
-`DISMISS_KEYBOARD` 并重新读屏。该动作使用独立的 `keyboard_dismiss_only`，只匹配明确的
-“隐藏键盘”按钮，不按 Done、Return 或 Search；没有这种按钮时返回 blocked。
-旧 daemon 会拒绝这个独立动作，不会忽略保护参数后按下 Search。
-它不清空搜索词、不提交，也不绕过遮挡保护。
-键盘仍在或再次遇到遮挡时返回 blocked；动作结果未知时不触发这条自动恢复路径。
+接收端和手机端都核对允许的请求方法和路径。回连可查找应用、读屏、输入及释放控制。登录、账号管理、守护进程配对、保存流程、写入应用笔记、修改主屏布局以及所有计划操作（含启停用的 PATCH）请用直连。回连启动时不运行调度器，每次新配对也有独立的状态目录，旧配对的计划不会恢复执行。撤销连接无法撤回已发给应用的动作。
+
+切换方式前先退出运行中的 Runner。主机带凭据启动时沿用原直连方式。手动会话空闲五分钟后结束。有效的保留请求会延长会话，解除或到期后恢复空闲检查。只有回连的实际操作或读取能延长会话，状态查询、心跳和守护进程内部轮询都不计入。锁屏时重连可能暂时无法读取受保护的配对文件，解锁后可再次读到原配对。公网无法唤醒已退出的 Runner，签名和更新仍走本地安装流程。
+
+### 配对和撤销
+
+- 命令行、内嵌守护进程和 Runner 使用配套版本。每次成功配对都会更换设备配对标识、隧道凭据和 Mac 的 MCP 凭据。重启接收端和 MCP，再打开 Runner。新连接使用派生凭据和一次性随机挑战，只有旧握手记录无法建立新会话。037c3d28 之前的草稿会让 TLS 终止端看到配对密钥，重新配对或撤销前应视为已暴露。升级时请重新配对。Mac 的控制凭据只在本机使用，手机端只接收 `/agent/` 请求，并在本机加入每次启动新生成的控制凭据。
+- `paired_snapshot` 清单仅供应用查找。需要更新名称时在本地重新配对，远程刷新只会重读原清单。在 iOS 上使用完整应用标识启动时跳过清单检查，新装应用也可以直接尝试启动。依赖实时 Apple 设备服务的功能仍需本地连接。
+- 正常解除配对时，先停止接收端、退出 Runner 并连回本地，再运行 `iphone-use remote --instance remote-mac connect-back forget`。先清空手机配对，再撤销 Mac 配对。手机写入失败会保留 Mac 原配对。同一 Mac 用户的配对和撤销依次执行，清除前核对当前归属。跨 Mac 或跨用户操作请安排好先后，读取归属和写入设备是两次操作。如果写入手机后中断，请重新配对恢复两端一致，或用 `forget --local` 完成 Mac 端撤销。
+- 手机丢失或无法连接时，用 `iphone-use remote --instance remote-mac connect-back forget --local` 单独撤销 Mac 配对。运行中的接收端每秒检查一次，发现配对更换或消失就会退出。手机上的副本仍然存在。如果 TLS 入口也失去信任，还需单独关闭入口或路由。取回手机后在本地清除旧配对。
+
+## 修订记录
+
+| 修订时间 | 修订摘要 |
+| --- | --- |
+| 2026-12-28 16:09:40 +08:00 | 合并 v0.39.1 使用指南，保留签名离线安装、独立信任根、通知型更新和共享 App 实例语义，明确升级不启动后台 Runner 构建。 |

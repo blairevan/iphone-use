@@ -89,6 +89,28 @@ pub(crate) struct Screen {
     pub(crate) targets: Vec<Target>,
     pub(crate) keyboard: bool,
     pub(crate) fingerprint: String,
+    /// Notes the daemon attached to this read, on entering an app.
+    pub(crate) notes: Option<AppNotes>,
+}
+
+/// What earlier runs or the person wrote down about an app.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AppNotes {
+    /// The app as the daemon named it: its label, or the launched bundle id.
+    pub(crate) key: String,
+    pub(crate) text: String,
+}
+
+impl AppNotes {
+    /// From the `registry` block of a screen read or a launch.
+    pub(crate) fn from_answer(answer: &Value) -> Option<Self> {
+        let registry = &answer["registry"];
+        let text = registry["app_notes"].as_str()?.trim();
+        (!text.is_empty()).then(|| AppNotes {
+            key: registry["key"].as_str().unwrap_or_default().trim().to_string(),
+            text: text.to_string(),
+        })
+    }
 }
 
 fn str_of<'a>(row: &'a Value, key: &str) -> &'a str {
@@ -193,6 +215,7 @@ pub(crate) fn observe_screen(tree: &Value) -> Screen {
         targets,
         keyboard,
         fingerprint,
+        notes: AppNotes::from_answer(tree),
     }
 }
 
@@ -244,6 +267,41 @@ pub(crate) fn controls(screen: &Screen) -> Vec<(&'static str, &'static str)> {
     list
 }
 
+/// The screens a run has stood on, to notice one step undoing the one before.
+#[derive(Default)]
+pub(crate) struct Trail(Vec<String>);
+
+impl Trail {
+    /// Record a step from `before` to `next`; true when it led back to the
+    /// screen the previous step started from.
+    pub(crate) fn step(&mut self, before: &Screen, next: &Screen) -> bool {
+        // The screen was read again between steps (a pause, a hand-off): what
+        // came before is no longer this run's doing.
+        if self.0.last() != Some(&before.fingerprint) {
+            self.0 = vec![before.fingerprint.clone()];
+        }
+        let returned = next.fingerprint != before.fingerprint
+            && self.0.len() >= 2
+            && self.0[self.0.len() - 2] == next.fingerprint;
+        self.0.push(next.fingerprint.clone());
+        returned
+    }
+}
+
+/// The step that opened the last `rounds` rounds of A, B, A, B … when every B
+/// led straight back to where A started. Alternating alone is not a loop
+/// ("+", "Next", "+", "Next" fills a form); returning to the same screen is.
+pub(crate) fn back_and_forth(history: &[Value], rounds: usize) -> Option<(String, Value)> {
+    let recent = history.get(history.len().checked_sub(rounds * 2)?..)?;
+    let key = |h: &Value| (h["action"].as_str().unwrap_or("").to_string(), h["target"].clone());
+    let (out, back) = (key(recent.first()?), key(recent.get(1)?));
+    (out != back
+        && recent.chunks(2).all(|pair| {
+            key(&pair[0]) == out && key(&pair[1]) == back && pair[1]["returned_to_earlier_screen"] == json!(true)
+        }))
+    .then_some(out)
+}
+
 /// Operations (with their target label) not to offer again: one that just
 /// changed nothing, or one already taken three times in the last four steps.
 /// Hardware: BACK on a top-level page twelve times in a row; tapping a search
@@ -268,6 +326,9 @@ pub(crate) fn stuck_actions(history: &[Value]) -> Vec<(String, Value)> {
         if recent.iter().filter(|a| **a == action).count() >= 2 && !avoid.contains(&key) {
             avoid.push(key);
         }
+    }
+    if let Some(key) = back_and_forth(history, 2).filter(|key| !avoid.contains(key)) {
+        avoid.push(key);
     }
     // A tap refused because something covers the target (usually the
     // keyboard over a Search key) fails the same way next step; its label
@@ -334,7 +395,7 @@ pub(crate) struct Models {
     pub(crate) http: reqwest::Client,
     pub(crate) typesafe_key: String,
     pub(crate) typesafe_model: String,
-    /// TypeSafe's API base (`https://api.typesafe.ai/v1`).
+    /// TypeSafe-compatible versioned base; `/systemone` is appended.
     pub(crate) typesafe_base: String,
     pub(crate) text_key: Option<String>,
     pub(crate) text_base: String,
@@ -361,7 +422,11 @@ impl Models {
                 .build()?,
             typesafe_key,
             typesafe_model: std::env::var("TYPESAFE_MODEL").unwrap_or_else(|_| "jev-latest".into()),
-            typesafe_base: "https://api.typesafe.ai/v1".into(),
+            typesafe_base: std::env::var("TYPESAFE_BASE_URL")
+                .ok()
+                .map(|value| value.trim().trim_end_matches('/').to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "https://api.typesafe.ai/v1".into()),
             text_key: std::env::var("TEXT_MODEL_API_KEY")
                 .ok()
                 .filter(|k| !k.trim().is_empty())
@@ -645,6 +710,22 @@ impl std::fmt::Display for ActionFailure {
 }
 impl std::error::Error for ActionFailure {}
 
+/// The run opened Spotlight and nothing that leaves it succeeded afterwards.
+/// Typing and scrolling stay in the search, and a refused or failed tap opened
+/// no result.
+pub(crate) fn left_in_spotlight(steps: &[Value]) -> bool {
+    steps
+        .iter()
+        .rev()
+        .filter(|s| s["error"].is_null() && s["ok"] != false && s["applied"] != false)
+        .find_map(|s| match s["action"].as_str()? {
+            "SPOTLIGHT" => Some(true),
+            "HOME" | "CLICK" | "BACK" | "LAUNCH" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 /// A lost reply is not proof that nothing happened. WAIT sends no mutation.
 fn record_action_outcome(entry: &mut Value, operation: &str, result: &Result<()>) {
     let (outcome, applied) = if operation == "WAIT" {
@@ -848,6 +929,7 @@ pub async fn run(daemon: &DaemonClient, opts: Options) -> Result<Value> {
         tokio::time::sleep(Duration::from_millis(800)).await;
     }
     let mut history: Vec<Value> = Vec::new();
+    let mut trail = Trail::default();
     let (mut jev_ms, mut act_ms, mut observe_ms, mut text_ms) = (0u128, 0u128, 0u128, 0u128);
     let mut outcome = "max_steps";
     let mut reason = Value::Null;
@@ -939,12 +1021,17 @@ pub async fn run(daemon: &DaemonClient, opts: Options) -> Result<Value> {
             }
         };
         entry["page_changed"] = json!(next.fingerprint != screen.fingerprint);
+        if trail.step(&screen, &next) {
+            entry["returned_to_earlier_screen"] = json!(true);
+        }
         history.push(entry);
         screen = next;
     }
+    let left_in = (outcome != "done" && left_in_spotlight(&history)).then_some("spotlight");
     Ok(json!({
         "ok": outcome == "done",
         "status": outcome,
+        "left_in": left_in,
         "reason": reason,
         "goal": goal,
         "steps": history.len(),
@@ -955,6 +1042,8 @@ pub async fn run(daemon: &DaemonClient, opts: Options) -> Result<Value> {
         "history": history,
         "next": if outcome == "done" {
             "The goal looks done; check the screen yourself before telling the user. If this is a task someone will repeat, the daemon's draft (phone_flow_draft) holds these steps — ask the user whether to save it as a flow."
+        } else if left_in.is_some() {
+            "Jev stopped before the goal with Spotlight search still open: tap the result there, or go home (phone_shortcut home) before starting something else."
         } else {
             "Jev stopped before the goal: read the screen (phone_elements) and continue by hand, or retry with a more specific goal."
         },
@@ -987,6 +1076,48 @@ pub async fn run(daemon: &DaemonClient, opts: Options) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typesafe_base_environment_preserves_prefixes_and_defaults_without_network() {
+        let _lock=crate::TEST_ENV.lock().unwrap();
+        struct Restore(Vec<(&'static str,Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {for (name,value) in &self.0 {match value {Some(value)=>std::env::set_var(name,value),None=>std::env::remove_var(name)}}}
+        }
+        let _restore=Restore(["TYPESAFE_API_KEY","TEXT_MODEL_API_KEY","TYPESAFE_BASE_URL","TYPESAFE_MODEL","TEXT_MODEL_BASE_URL"]
+            .into_iter().map(|name|(name,std::env::var_os(name))).collect());
+        std::env::set_var("TYPESAFE_API_KEY","fixture-typesafe");
+        std::env::set_var("TEXT_MODEL_API_KEY","fixture-text");
+        std::env::set_var("TYPESAFE_MODEL","@makers/jev");
+        std::env::set_var("TEXT_MODEL_BASE_URL","http://127.0.0.1:9/text/v1/");
+        for (supplied,expected) in [(None,"https://api.typesafe.ai/v1"),(Some(""),"https://api.typesafe.ai/v1"),
+            (Some(" \t "),"https://api.typesafe.ai/v1"),(Some("///"),"https://api.typesafe.ai/v1"),
+            (Some("  https://gateway.example/team/v1/// \t"),"https://gateway.example/team/v1"),
+            (Some("http://127.0.0.1:8080"),"http://127.0.0.1:8080")] {
+            if let Some(value)=supplied {std::env::set_var("TYPESAFE_BASE_URL",value);} else {std::env::remove_var("TYPESAFE_BASE_URL");}
+            let models=super::Models::from_env().unwrap();
+            assert_eq!(models.typesafe_base,expected);
+            assert_eq!(models.typesafe_model,"@makers/jev");
+            assert_eq!(models.text_base,"http://127.0.0.1:9/text/v1");
+        }
+    }
+
+    #[test]
+    fn a_run_that_stops_in_spotlight_is_recognised() {
+        let ok = |action: &str| serde_json::json!({"action": action});
+        let refused = serde_json::json!({"action": "CLICK", "applied": false, "error": "stale_element"});
+        for (steps, want) in [
+            (vec![ok("SPOTLIGHT"), ok("TYPE_TEXT")], true),
+            (vec![ok("SPOTLIGHT"), ok("TYPE_TEXT"), refused.clone(), ok("WAIT")], true),
+            (vec![ok("SPOTLIGHT"), ok("TYPE_TEXT"), ok("CLICK")], false),
+            (vec![ok("SPOTLIGHT"), ok("HOME")], false),
+            (vec![serde_json::json!({"action": "SPOTLIGHT", "ok": false})], false),
+            (vec![ok("CLICK"), refused], false),
+            (vec![], false),
+        ] {
+            assert_eq!(super::left_in_spotlight(&steps), want, "{steps:?}");
+        }
+    }
+
     #[test]
     fn keyboard_occlusion_recovers_once_without_forcing_unknown_or_hidden_targets() {
         let screen = super::observe_screen(
@@ -1253,6 +1384,40 @@ mod tests {
         assert_eq!(parse_field_text(r#"{"text": ""}"#), None);
         assert_eq!(parse_field_text(r#"{"text": "a", "x": 1}"#), None);
         assert_eq!(parse_field_text("sure! {\"text\":\"a\"}"), None);
+    }
+
+    #[test]
+    fn going_back_and_forth_is_noticed_only_when_the_screen_returns() {
+        let page = |label: &str| observe_screen(&json!({"snapshot": "S", "elements": [
+            {"kind": "Application", "label": "设置"}, {"kind": "Button", "label": label}]}));
+        let (list, detail) = (page("电池"), page("电池健康"));
+        let run = |screens: &[&Screen]| {
+            let mut trail = Trail::default();
+            screens.windows(2).enumerate().map(|(i, pair)| {
+                let mut h = if i % 2 == 0 { json!({"action": "CLICK", "target": "电池"}) }
+                    else { json!({"action": "BACK", "target": Value::Null}) };
+                h["page_changed"] = json!(true);
+                if trail.step(pair[0], pair[1]) { h["returned_to_earlier_screen"] = json!(true); }
+                h
+            }).collect::<Vec<Value>>()
+        };
+        let click = ("CLICK".to_string(), json!("电池"));
+        let looping = run(&[&list, &detail, &list, &detail, &list]);
+        assert_eq!(back_and_forth(&looping, 2), Some(click.clone()));
+        assert_eq!(stuck_actions(&looping), vec![click]);
+        assert_eq!(back_and_forth(&looping, 3), None);
+        assert_eq!(back_and_forth(&looping[..2], 2), None, "one visit and back is normal");
+
+        // The same two actions while the screens move on: a form being filled.
+        let pages: Vec<Screen> = (0..5).map(|n| page(&format!("第 {n} 页"))).collect();
+        let filling = run(&pages.iter().collect::<Vec<_>>());
+        assert_eq!(back_and_forth(&filling, 2), None);
+        assert!(stuck_actions(&filling).is_empty());
+
+        // A screen read again in between starts over.
+        let mut trail = Trail::default();
+        assert!(!trail.step(&list, &detail));
+        assert!(!trail.step(&page("别的"), &list));
     }
 
     #[test]

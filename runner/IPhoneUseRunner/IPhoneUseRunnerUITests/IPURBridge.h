@@ -23,6 +23,8 @@ FOUNDATION_EXPORT NSString *const IPURTreeErrorKey;      // NSString
 FOUNDATION_EXPORT NSString *const IPURTreeNodeCountKey;  // NSNumber
 FOUNDATION_EXPORT NSString *const IPURTreeDepthKey;      // NSNumber: the accepted request depth
 FOUNDATION_EXPORT NSString *const IPURTreeTruncatedKey;  // NSNumber(BOOL)
+FOUNDATION_EXPORT NSString *const IPURTreeTimedOutKey; // NSNumber(BOOL): native AX IPC timeout
+FOUNDATION_EXPORT NSString *const IPURTreeBudgetExhaustedKey; // NSNumber(BOOL): no further AX requests
 FOUNDATION_EXPORT NSString *const IPURTreeExtensionCallsKey; // NSNumber: re-rooted follow-up requests
 /// Node key holding the live XCAccessibilityElement, present only in trees requested with
 /// `includeElements:YES`. Never JSON-serialize such a tree.
@@ -51,23 +53,35 @@ FOUNDATION_EXPORT NSString *const IPURNodeAXElementKey;
 /// `XCUIDevice.sharedDevice.accessibilityInterface` (XCAXClient_iOS), or nil.
 + (nullable id)axClient;
 
+/// Explicit process-scoped XCTest AX timeout configuration. Reports the remote
+/// setter acknowledgement separately from the local client timeout value.
++ (NSDictionary<NSString *, id> *)configureAXTimeout:(double)seconds;
+
 /// Pids of the applications the AX client reports as active.
 + (NSArray<NSNumber *> *)activeApplicationPIDs;
 
 /// The AX element of an active application with this pid, or nil when it is not active.
 + (nullable id)activeApplicationElementForPID:(int)pid;
 
-/// The foreground application's AX element (XCAccessibilityElement), resolved from
-/// `activeApplications`: the only non-SpringBoard active app when there is exactly one, else a
-/// hit-test at `probePoint` (screen points), else the first non-SpringBoard app, else SpringBoard.
-/// Writes its pid into `pid`.
+/// The foreground application's AX root, proven by distributed hit tests.
+/// probePoint is the screen centre in screen points. Three agreeing probes
+/// take the fast path; otherwise a candidate needs five of nine votes.
+/// No candidate proven: returns nil and writes pid=0, never list-order fallback.
 + (nullable id)foregroundApplicationElementWithProbePoint:(CGPoint)probePoint pid:(int *)pid;
+
+/// Why the last foreground resolution proved nothing (votes per candidate,
+/// missed and hosted probes, and how each hosted-ownership scan ended);
+/// nil after a proven one. Main thread only.
++ (nullable NSString *)lastForegroundDiagnostic;
+
+/// Drops hosted-process owners remembered across requests (tests).
++ (void)forgetHostedOwners;
 
 /// Same, with the probe point computed only when the hit-test needs it.
 + (nullable id)foregroundApplicationElementWithProbe:(CGPoint (NS_NOESCAPE ^)(void))probe pid:(int *)pid
   NS_SWIFT_NAME(foregroundApplicationElement(probePoint:pid:));
 
-/// Per-request cache of the active-application list and SpringBoard element (main thread only).
+/// Per-request cache of active roots, SpringBoard and the proven foreground (main thread only).
 /// Enabling or disabling clears it; synthesized touches clear it too.
 + (void)setRequestCacheEnabled:(BOOL)enabled;
 + (void)invalidateRequestCache;
@@ -82,11 +96,20 @@ FOUNDATION_EXPORT NSString *const IPURNodeAXElementKey;
   allowDispatch:(BOOL (NS_NOESCAPE ^)(void))allowDispatch
   NS_SWIFT_NAME(synthesizeFocusTap(forAXElement:at:pid:allowDispatch:));
 
+/// Web fields can be hosted by a different process. The registered AX
+/// owner must still own the exact hit, while the app receives the touch.
++ (nullable NSString *)synthesizePasteFocusTap:(id)element atPoint:(CGPoint)point
+    appPID:(int)pid ownerPID:(int)owner
+    allowDispatch:(BOOL (NS_NOESCAPE ^)(void))allowDispatch
+    NS_SWIFT_NAME(synthesizePasteFocusTap(_:at:appPID:ownerPID:allowDispatch:));
+
 + (int)pidForAXElement:(id)element;
 
 /// Bundle id of a running process, via XCUIDevice.applicationMonitor
 /// monitoredApplicationWithProcessIdentifier:. Cached per pid.
 + (nullable NSString *)bundleIDForPID:(int)pid;
+/// fresh:YES skips the 60 s cache: a recycled pid must not keep its old name.
++ (nullable NSString *)bundleIDForPID:(int)pid fresh:(BOOL)fresh;
 
 /// XCUIApplication for a running pid (applicationMonitor), or nil.
 + (nullable XCUIApplication *)applicationForPID:(int)pid;
@@ -98,11 +121,12 @@ FOUNDATION_EXPORT NSString *const IPURNodeAXElementKey;
 /// within 250 ms share one answer.
 + (NSInteger)interfaceOrientation;
 
-/// Main screen points from a shallow SpringBoard snapshot, falling back to UIKit when the
-/// system frame is unavailable. The runner host's UIScreen can be a 320x480 compatibility
-/// viewport; both bounds checks and synthesized touch conversion must use the system frame.
-/// A valid system frame is kept for the runner's lifetime; the UIKit fallback only for one
-/// command request, so the system frame is tried again.
+/// Screen points from shallow snapshots of the SpringBoard root and the active applications'
+/// roots (the largest valid frame), falling back to UIKit when none is available. The runner
+/// host's UIScreen can be a 320x480 compatibility viewport; both bounds checks and synthesized
+/// touch conversion must use the system frame. A snapshot answer is kept for one second, so a
+/// foldable that changes screens (issue #447) is noticed; the UIKit fallback only for one
+/// command request, so the snapshots are tried again.
 + (CGSize)screenSizePoints;
 
 /// Process id of an XCUIApplication (private `processID`), or 0.
@@ -157,6 +181,17 @@ FOUNDATION_EXPORT NSString *const IPURNodeAXElementKey;
                                    extensionCallLimit:(NSInteger)extensionCallLimit
                                           rememberKey:(nullable NSString *)rememberKey
                                       includeElements:(BOOL)includeElements;
+
+/// Cooperative work budget for a source read. A blocking AX request cannot be
+/// cancelled here; once it returns, an expired budget prevents further depth
+/// retries or frontier requests. Zero preserves the existing unbudgeted callers.
++ (NSDictionary<NSString *, id> *)runnerTreeForAXElement:(id)axElement
+                                             maxDepth:(NSInteger)maxDepth
+                                             maxNodes:(NSInteger)maxNodes
+                                   extensionCallLimit:(NSInteger)extensionCallLimit
+                                          rememberKey:(nullable NSString *)rememberKey
+                                      includeElements:(BOOL)includeElements
+                                             budgetMs:(NSInteger)budgetMs;
 
 /// Optional, element-only AX editable attribute. nil means unavailable, never true.
 + (nullable NSNumber *)editableStateForAXElement:(id)element

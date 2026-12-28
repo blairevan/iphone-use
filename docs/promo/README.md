@@ -1,5 +1,7 @@
 # iphone-use promo video
 
+> Historical: the film was recorded with v0.17.14 on 2026-10-10 and these sources are not updated for later builds.
+
 A 55-second film rendered with [motion-use](https://github.com/leeguooooo/motion-use) ≥ 0.5: Chinese and English, 1920×1080 and 1080×1920, narrated, with subtitles timed from the narration.
 
 ```bash
@@ -20,3 +22,9 @@ Everything on screen is real, recorded on 2026-10-10 with iphone-use v0.17.14 on
 Only harmless screens were recorded: no Settings root (account name), About (serial, IMEI), home screen or Notes folder list.
 
 Narration uses edge-tts voices (approved for publishing by the owner, 2026-10-10). The Chinese script spells "A I" and says 再试 rather than 重试 so the voice pronounces them right; subtitles show AI. README embeds: GitHub plays attachments up to 10 MB inline (`motion-use render . --allow-code --target github`).
+
+## 修订记录
+
+| 修订时间 | 修订摘要 |
+| --- | --- |
+| 2026-12-28 16:46:41 +0800 | 合入 v0.39.1 正式版文档；保留本地安全加固、无线重连及安装迁移约束，实际验收见本轮升级记录。 |

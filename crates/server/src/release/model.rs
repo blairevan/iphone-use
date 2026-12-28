@@ -67,7 +67,7 @@ pub struct Floor {
 
 /// SHA-256 identifies immutable bytes; authenticity is checked separately.
 pub fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// Decode bounded exact signed bytes, never a reserialized JSON object.

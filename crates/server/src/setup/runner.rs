@@ -73,6 +73,31 @@ pub fn supports_no_test_diagnostics(help: &str) -> bool {
     help.contains(NO_TEST_DIAGNOSTICS[0])
 }
 
+/// Whether `xcodebuild` takes `-collect-test-diagnostics` (see
+/// [`NO_TEST_DIAGNOSTICS`]). Asked once per supervisor run and
+/// xcodebuild; an xcodebuild whose `-help` cannot be read is treated as
+/// lacking it, so the launch keeps working on any Xcode.
+pub(crate) fn xcodebuild_has_no_diagnostics(xcodebuild: &Path) -> bool {
+    static CACHE: std::sync::Mutex<Option<(PathBuf, bool)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((path, supported)) = cache.as_ref() {
+        if path == xcodebuild {
+            return *supported;
+        }
+    }
+    let supported = std::process::Command::new(xcodebuild)
+        .arg("-help")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            supports_no_test_diagnostics(&String::from_utf8_lossy(&out.stdout))
+                || supports_no_test_diagnostics(&String::from_utf8_lossy(&out.stderr))
+        });
+    *cache = Some((xcodebuild.to_path_buf(), supported));
+    supported
+}
+
 /// What the runner's `.xctestrun` must say so XCTest records nothing on the
 /// phone (#402). Since Xcode 15 a UI test screen-records the whole session by
 /// default (`PreferredScreenCaptureFormat = screenRecording`) and keeps the
@@ -114,7 +139,9 @@ pub fn set_test_recording(xctestrun: &Path, values: &[(&str, &str); 3]) -> Resul
         return Err(format!("{} is not a dictionary", xctestrun.display()));
     };
     let mut changed = false;
+    let mut found_target = false;
     let mut apply = |target: &mut plist::Dictionary| {
+        found_target = true;
         for &(key, want) in values {
             if target.get(key).and_then(plist::Value::as_string) != Some(want) {
                 target.insert(key.to_string(), plist::Value::String(want.to_string()));
@@ -136,10 +163,13 @@ pub fn set_test_recording(xctestrun: &Path, values: &[(&str, &str); 3]) -> Resul
                 }
             }
         } else if let Some(target) = entry.as_dictionary_mut() {
-            if target.contains_key("TestBundlePath") || target.contains_key("TestHostPath") {
+            if target.contains_key("TestBundlePath") || target.contains_key("TestHostPath") || target.contains_key("TestBundleDestinationRelativePath") {
                 apply(target);
             }
         }
+    }
+    if !found_target {
+        return Err(format!("{} contains no recognizable XCTest targets", xctestrun.display()));
     }
     if !changed {
         return Ok(false);
@@ -359,6 +389,7 @@ pub fn runner_argv(
     udid: &str,
     xctestrun: &Path,
     no_diagnostics: bool,
+    over_tunnel: bool,
 ) -> Result<Vec<String>, String> {
     let mut args = vec![
         "-destination".into(),
@@ -368,6 +399,11 @@ pub fn runner_argv(
         xctestrun.to_string_lossy().into_owned(),
         format!("-only-testing:{RUNNER_TEST_ID}"),
     ];
+    // A slow CoreDevice assertion can finish after Xcode's 60s default.
+    // Give the current connection a chance rather than starting it over.
+    if over_tunnel {
+        args.extend(["-destination-timeout".to_owned(), "140".to_owned()]);
+    }
     if no_diagnostics {
         args.extend(NO_TEST_DIAGNOSTICS.map(String::from));
     }
@@ -1481,7 +1517,7 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             super::super::embed::EmbedLib {
                 path: path.clone(),
-                sha256: format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes)),
+                sha256: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes)),
             }
         };
         let component = super::super::embed::cache_component;

@@ -14,6 +14,8 @@ pub mod hints;
 pub mod http;
 mod instances;
 pub mod jev;
+/// A client for a named installed daemon instance (`default`, `i13`, …).
+pub use instances::client as instance_client;
 pub mod outputs;
 pub mod registry;
 pub mod safe_log;

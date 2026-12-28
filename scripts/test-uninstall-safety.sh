@@ -476,7 +476,7 @@ runner_state_fixture() {
     mkdir -p "$state/runner/IPhoneUseRunner/IPhoneUseRunner.xcodeproj" \
         "$state/runner-build/Build/Products/Debug-iphoneos/iPhoneUse-Runner.app"
     printf '{}\n' > "$state/runner/IPhoneUseRunner/IPhoneUseRunner.xcodeproj/project.pbxproj"
-    for name in runner-product.json runner-product-build.log \
+    for name in runner-installed-v1 IPhoneUseRunner_wifi.xctestrun runner-product.json runner-product-build.log \
         runner-product-build.repair.log runner-retry-state.v1 \
         runner-xcode-compat.xcconfig runner-setup-status.json runner-setup-status.json.lock; do
         printf 'x\n' > "$state/$name"
@@ -499,5 +499,113 @@ fi
 [ -f "$TEST_HOME/.iphone-use/runner/IPhoneUseRunner/IPhoneUseRunner.xcodeproj/project.pbxproj" ] \
     || fail_test "runner sources were removed while a named instance still builds from them"
 pass "shared runner sources survive while a named instance remains"
+
+# Agent-skill cleanup owns only the two content-bound installer files.
+new_home "agent-skill-owned"
+skill="$TEST_HOME/.agents/skills/iphone-use"
+mkdir -p "$skill" "$TEST_HOME/.claude/skills"
+printf '%s\n' 'fixture installed skill' > "$skill/SKILL.md"
+printf 'skill_sha256=%s\n' "$(shasum -a 256 "$skill/SKILL.md" | awk '{print $1}')" > "$skill/.iphone-use-release"
+ln -s ../../.agents/skills/iphone-use "$TEST_HOME/.claude/skills/iphone-use"
+printf '%s\n' '{"skills":{"other":{}}}' > "$TEST_HOME/.agents/.skill-lock.json"
+cp "$TEST_HOME/.agents/.skill-lock.json" "$TEST_ROOT/original-lock"
+run_uninstall >"$TEST_ROOT/out" 2>"$TEST_ROOT/err" || fail_test "owned skill uninstall failed"
+[ ! -e "$skill" ] && [ ! -L "$TEST_HOME/.claude/skills/iphone-use" ] \
+    || fail_test "owned installed skill was retained"
+python3 - "$TEST_HOME/.agents/.skill-lock.json" <<'PY_SKILL'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    assert json.load(stream)["skills"] == {"other": {}}
+PY_SKILL
+cmp "$TEST_ROOT/original-lock" "$TEST_HOME/.agents/.skill-lock.json" \
+    || fail_test "normal completed-install lock was rewritten"
+[ ! -e "$TEST_HOME/.agents/.skill-lock.json.iphone-use.bak" ] \
+    || fail_test "normal completed-install lock created an unnecessary backup"
+pass "default uninstall removes the content-bound skill and leaves its cleaned lock unchanged"
+
+for kind in extra-file double-dot-file modified-skill unmarked-skill; do
+    new_home "agent-skill-$kind"
+    skill="$TEST_HOME/.agents/skills/iphone-use"
+    mkdir -p "$skill"
+    printf '%s\n' 'fixture installed skill' > "$skill/SKILL.md"
+    printf 'skill_sha256=%s\n' "$(shasum -a 256 "$skill/SKILL.md" | awk '{print $1}')" > "$skill/.iphone-use-release"
+    case "$kind" in
+        extra-file) printf '%s\n' user-data > "$skill/user.txt" ;;
+        double-dot-file) printf '%s\n' user-data > "$skill/..private" ;;
+        modified-skill) printf '%s\n' user-content >> "$skill/SKILL.md" ;;
+        unmarked-skill) rm "$skill/.iphone-use-release" ;;
+    esac
+    run_uninstall >"$TEST_ROOT/out" 2>"$TEST_ROOT/err" || fail_test "custom skill uninstall failed ($kind)"
+    [ -f "$skill/SKILL.md" ] || fail_test "user skill was removed ($kind)"
+    case "$kind" in
+        extra-file) [ "$(cat "$skill/user.txt")" = user-data ] || fail_test "user file was removed" ;;
+        double-dot-file) [ "$(cat "$skill/..private")" = user-data ] || fail_test "hidden user file was removed" ;;
+        modified-skill) grep -Fx user-content "$skill/SKILL.md" >/dev/null || fail_test "user skill modification was lost" ;;
+    esac
+done
+pass "uninstall preserves additional files, modified skills and unmarked skill directories"
+
+# A later same-name lock record has no transaction receipt, even with a familiar source.
+for kind in foreign-source familiar-source; do
+    new_home "agent-lock-$kind"
+    mkdir -p "$TEST_HOME/.agents"
+    if [ "$kind" = foreign-source ]; then
+        printf '%s\n' '{"skills":{"iphone-use":{"source":"other/iphone-use"},"other":{}}}' > "$TEST_HOME/.agents/.skill-lock.json"
+    else
+        printf '%s\n' '{"skills":{"iphone-use":{"source":"leeguooooo/iphone-use"},"other":{}}}' > "$TEST_HOME/.agents/.skill-lock.json"
+    fi
+    chmod 600 "$TEST_HOME/.agents/.skill-lock.json"
+    cp "$TEST_HOME/.agents/.skill-lock.json" "$TEST_ROOT/original-lock"
+    printf '%s\n' sentinel-private-data > "$TEST_ROOT/sentinel"
+    chmod 600 "$TEST_ROOT/sentinel"
+    ln -s "$TEST_ROOT/sentinel" "$TEST_HOME/.agents/.skill-lock.json.iphone-use.bak"
+    run_uninstall >"$TEST_ROOT/out" 2>"$TEST_ROOT/err" || fail_test "unproven lock uninstall failed"
+    cmp "$TEST_ROOT/original-lock" "$TEST_HOME/.agents/.skill-lock.json" \
+        || fail_test "unproven lock entry was removed ($kind)"
+    [ "$(cat "$TEST_ROOT/sentinel")" = sentinel-private-data ] \
+        || fail_test "backup symlink target was overwritten"
+    [ -L "$TEST_HOME/.agents/.skill-lock.json.iphone-use.bak" ] \
+        || fail_test "foreign backup path was replaced"
+    grep -q 'no installer transaction ownership proof' "$TEST_ROOT/err" \
+        || fail_test "preserved unproven lock ownership was not reported"
+done
+pass "unproven lock entries and backup symlink sentinels remain byte-for-byte unchanged"
+
+# An actual local install removes floating entries itself; uninstall needs no lock rewrite.
+new_home "agent-lock-actual-install"
+mkdir -p "$TEST_HOME/.agents"
+printf '%s\n' '{"skills":{"iphone-use":{"source":"leeguooooo/iphone-use"},"other":{"source":"example/other"}}}' > "$TEST_HOME/.agents/.skill-lock.json"
+chmod 600 "$TEST_HOME/.agents/.skill-lock.json"
+touch "$TEST_HOME/.iphone-use-installer-test-root"
+cp "$ROOT/skills/iphone-use/SKILL.md" "$TEST_HOME/expected-skill.md"
+env HOME="$TEST_HOME" IPHONE_USE_INTERNAL_TEST_SKILL_ONLY=1 \
+    IPHONE_USE_INTERNAL_TEST_EXPECTED="$TEST_HOME/expected-skill.md" \
+    /bin/bash "$ROOT/install.sh" >"$TEST_ROOT/install-out" 2>"$TEST_ROOT/install-err" \
+    || fail_test "normal skill install transaction failed"
+cp "$TEST_HOME/.agents/.skill-lock.json" "$TEST_ROOT/installed-lock"
+run_uninstall >"$TEST_ROOT/out" 2>"$TEST_ROOT/err" || fail_test "normal installed skill uninstall failed"
+cmp "$TEST_ROOT/installed-lock" "$TEST_HOME/.agents/.skill-lock.json" \
+    || fail_test "completed install lock was changed by uninstall"
+[ ! -e "$TEST_HOME/.agents/skills/iphone-use" ] || fail_test "normally installed skill was not removed"
+python3 - "$TEST_HOME/.agents/.skill-lock.json" <<'PY_NORMAL_LOCK'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    assert json.load(stream)["skills"] == {"other": {"source": "example/other"}}
+PY_NORMAL_LOCK
+pass "actual installed skill cleanup preserves the already-clean transaction lock"
+
+# A symlinked lock is not opened or rewritten, and does not create a backup.
+new_home "agent-lock-symlink"
+mkdir -p "$TEST_HOME/.agents"
+printf '%s\n' '{"skills":{"iphone-use":{"source":"user-owned"}}}' > "$TEST_ROOT/sentinel"
+chmod 600 "$TEST_ROOT/sentinel"
+cp "$TEST_ROOT/sentinel" "$TEST_ROOT/original-sentinel"
+ln -s "$TEST_ROOT/sentinel" "$TEST_HOME/.agents/.skill-lock.json"
+run_uninstall >"$TEST_ROOT/out" 2>"$TEST_ROOT/err" || fail_test "symlink lock uninstall failed"
+cmp "$TEST_ROOT/original-sentinel" "$TEST_ROOT/sentinel" || fail_test "symlink lock target changed"
+[ -L "$TEST_HOME/.agents/.skill-lock.json" ] || fail_test "symlink lock replaced"
+[ ! -e "$TEST_HOME/.agents/.skill-lock.json.iphone-use.bak" ] || fail_test "unsafe lock created a backup"
+grep -q 'unsafe or unreadable skills lock' "$TEST_ROOT/err" || fail_test "unsafe lock preservation was not reported"
+pass "symlinked lock is rejected without following it or creating a backup"
 
 printf '1..%d\n' "$pass_count"

@@ -1,5 +1,7 @@
 # Single calls vs one batch — iPhone 13, 2026-10-07
 
+> Historical: a one-off measurement from 2026-10-07, kept for the record and not updated for later builds.
+
 A matched-task comparison of two ways to use the **same build**. It is not a
 comparison between versions and makes no general speed-up claim.
 
@@ -85,3 +87,9 @@ of it is published here. The records keep only the structure, the counts,
 the daemon's run summaries and the error codes. A scan for those names,
 device UDIDs and tokens finds nothing. The phone's UDID is not in
 [`ab.py`](ab.py) either; the driver reads it from `AB_UDID`.
+
+## 修订记录
+
+| 修订时间 | 修订摘要 |
+| --- | --- |
+| 2026-12-28 16:46:41 +0800 | 合入 v0.39.1 正式版文档；保留本地安全加固、无线重连及安装迁移约束，实际验收见本轮升级记录。 |

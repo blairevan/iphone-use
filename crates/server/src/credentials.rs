@@ -193,6 +193,22 @@ impl Store {
         Ok((record, token))
     }
 
+    /// Renew one shared account grant without reopening implicit admission.
+    /// Explicit closure also denies an account that has not paired here yet;
+    /// fresh QR codes still use the separate explicit `register` operation.
+    pub fn register_account_grant(
+        &mut self,
+        secret: &[u8],
+        subject: &str,
+        now: u64,
+    ) -> Result<Record> {
+        let id = Self::id(secret, "device", subject);
+        if !self.data.allow_legacy && !self.data.records.contains_key(&id) {
+            bail!("implicit account admission is closed");
+        }
+        self.register(secret, "device", subject, "Account grant", Scope::Control, now)
+    }
+
     /// Apply a one-way revocation atomically; a new credential gets a new id.
     pub fn revoke(&mut self, id: &str) -> Result<()> {
         let mut next = self.data.clone();
@@ -263,6 +279,40 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Implicit account admission stays closed after revocation and restart.
+    #[test]
+    fn account_admission_closure_is_persistent_and_qr_registration_remains_explicit() -> Result<()> {
+        for revoke_all in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let dir = std::fs::canonicalize(temp.path())?;
+            let mut store = Store::open(&dir)?;
+            if revoke_all {
+                store.revoke_all()?;
+            } else {
+                store.revoke_devices()?;
+            }
+            drop(store);
+            let mut store = Store::open(&dir)?;
+            assert!(store.register_account_grant(b"fixture", "account-first-use", 1).is_err());
+            assert!(store.register(b"fixture", "device", "fresh-qr", "QR", Scope::Control, 1).is_ok());
+        }
+        Ok(())
+    }
+
+    /// Reissuing an account token never promotes a narrowed or revoked grant.
+    #[test]
+    fn shared_account_grant_keeps_scope_and_refuses_revival() -> Result<()> {
+        let mut store = Store::default();
+        let first = store.register(b"fixture", "device", "account-shared", "Account", Scope::Read, 1)?;
+        let renewed = store.register_account_grant(b"fixture", "account-shared", 2)?;
+        assert_eq!(first.id, renewed.id);
+        assert_eq!(renewed.scope, Scope::Read);
+        store.revoke(&first.id)?;
+        assert!(store.register_account_grant(b"fixture", "account-shared", 3).is_err());
+        Ok(())
+    }
+
     #[test]
     fn device_renewal_keeps_identity_and_revocation_survives_restart() {
         let temp = tempfile::tempdir().unwrap();

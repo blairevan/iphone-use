@@ -561,7 +561,7 @@ expected_role_valid() {
 # contains must still have one of the exact runner/relay shapes that setup writes.
 # The device runner is launched from its built product; the WebDriverAgent form
 # is what releases before it wrote, and stays recognised for their leftovers.
-RUNNER_ARGV_PATTERN='^(/[^ ]*/)?xcodebuild -destination platform=iOS,id=[0-9A-Fa-f-]+ test-without-building -xctestrun /[^ ]+/IPhoneUseRunner_[^ /]+\.xctestrun -only-testing:IPhoneUseRunnerUITests/RunnerTests/testServe( -collect-test-diagnostics never)?( -allowProvisioningUpdates -authenticationKeyPath /[^|[:cntrl:]]+\.p8 -authenticationKeyID [A-Za-z0-9]+ -authenticationKeyIssuerID [A-Za-z0-9-]+ -allowProvisioningDeviceRegistration)?$'
+RUNNER_ARGV_PATTERN='^(/[^ ]*/)?xcodebuild -destination platform=iOS,id=[0-9A-Fa-f-]+ test-without-building -xctestrun /[^ ]+/IPhoneUseRunner_[^ /]+\.xctestrun -only-testing:IPhoneUseRunnerUITests/RunnerTests/testServe( -destination-timeout 140)?( -collect-test-diagnostics never)?( -allowProvisioningUpdates -authenticationKeyPath /[^|[:cntrl:]]+\.p8 -authenticationKeyID [A-Za-z0-9]+ -authenticationKeyIssuerID [A-Za-z0-9-]+ -allowProvisioningDeviceRegistration)?$'
 command_matches_expected() {
     local command="$1"
     local expected="$2"
@@ -1058,6 +1058,123 @@ PY
     return 0
 }
 
+# install.sh lays the agent skill down at ~/.agents/skills/iphone-use (one
+# file, SKILL.md), links ~/.claude/skills/iphone-use to it for Claude Code,
+# and strips a floating `skills.iphone-use` entry from the global skills
+# lock. Shared by every instance, so all of it goes with the default one;
+# anything that is not what install.sh created is left alone with a warning.
+remove_agent_skill() {
+    local canonical="$HOME/.agents/skills/iphone-use"
+    local link="$HOME/.claude/skills/iphone-use"
+    local current owner entry parent_real digest
+    if [ -L "$link" ]; then
+        current="$(readlink "$link" 2>/dev/null || true)"
+        if [ "$current" = "../../.agents/skills/iphone-use" ] || [ "$current" = "$canonical" ]; then
+            if [ "$DRY_RUN" = "1" ]; then
+                plan "remove Claude Code skill link $link"
+            elif rm -f "$link"; then
+                ok "removed $link"
+                rmdir "$HOME/.claude/skills" 2>/dev/null || true
+            else
+                warn "could not remove $link"
+            fi
+        else
+            warn "preserving $link: it points at ${current:-an unreadable target}, not the installed skill"
+        fi
+    elif [ -e "$link" ]; then
+        warn "preserving $link: not the symlink install.sh creates"
+    fi
+
+    if [ -L "$canonical" ]; then
+        warn "preserving $canonical: install.sh never makes it a symlink"
+    elif [ -d "$canonical" ]; then
+        owner="$(stat -f '%u' "$canonical" 2>/dev/null || true)"
+        parent_real="$(cd -P "$HOME/.agents/skills" 2>/dev/null && pwd -P || true)"
+        if [ "$owner" != "$UID_NUM" ]; then
+            warn "preserving $canonical: not owned by uid $UID_NUM"
+        elif [ "$parent_real" != "$HOME/.agents/skills" ]; then
+            warn "preserving $canonical: its parent resolves elsewhere ($parent_real)"
+        elif [ ! -f "$canonical/SKILL.md" ]; then
+            warn "preserving $canonical: no SKILL.md, so not the skill install.sh laid down"
+        else
+            # Only the exact transaction files belong to this installer.
+            # A modified skill or any additional entry may be user work.
+            for entry in "$canonical"/* "$canonical"/.[!.]* "$canonical"/..?*; do
+                [ -e "$entry" ] || [ -L "$entry" ] || continue
+                case "${entry##*/}" in
+                    SKILL.md|.iphone-use-release) ;;
+                    *) warn "preserving $canonical: $entry was not written by install.sh"; return 0 ;;
+                esac
+                if [ -L "$entry" ] || [ ! -f "$entry" ] \
+                    || [ "$(stat -f '%u' "$entry" 2>/dev/null || true)" != "$UID_NUM" ]; then
+                    warn "preserving $canonical: $entry is not an owned regular installer file"
+                    return 0
+                fi
+            done
+            digest="$(shasum -a 256 "$canonical/SKILL.md")" || {
+                warn "preserving $canonical: could not verify its installed content"
+                return 0
+            }
+            if ! grep -Fx "skill_sha256=${digest%% *}" "$canonical/.iphone-use-release" >/dev/null 2>&1; then
+                warn "preserving $canonical: no matching installer content marker"
+                return 0
+            fi
+            if [ "$DRY_RUN" = "1" ]; then
+                plan "remove agent skill directory $canonical"
+            elif rm -f "$canonical/SKILL.md" "$canonical/.iphone-use-release" \
+                && rmdir "$canonical"; then
+                ok "removed $canonical"
+                rmdir "$HOME/.agents/skills" 2>/dev/null || true
+                rmdir "$HOME/.agents" 2>/dev/null || true
+            else
+                warn "could not remove $canonical"
+            fi
+        fi
+    elif [ -e "$canonical" ]; then
+        warn "preserving $canonical: not a directory"
+    fi
+
+    remove_skill_lock_entry "$HOME/.agents/.skill-lock.json"
+    # install.sh also keeps the XDG skills lock clean when XDG_STATE_HOME is set.
+    [ -z "${XDG_STATE_HOME:-}" ] \
+        || remove_skill_lock_entry "${XDG_STATE_HOME%/}/skills/.skill-lock.json"
+    return 0
+}
+
+# The local installer removes floating entries during its signed skill transaction;
+# it never creates an owned lock entry or a receipt binding one to that transaction.
+# Later same-name entries therefore belong to an unknown writer and stay untouched.
+remove_skill_lock_entry() {
+    local file="$1" rc=0
+    [ -e "$file" ] || [ -L "$file" ] || return 0
+    command -v python3 >/dev/null 2>&1 || {
+        warn "preserving $file: cannot inspect its unproven lock ownership"
+        return 0
+    }
+    python3 - "$file" 2>/dev/null <<'PY_LOCK' || rc=$?
+import json, os, stat, sys
+path = sys.argv[1]
+try:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
+                or metadata.st_mode & 0o077 or metadata.st_size > 1024 * 1024):
+            sys.exit(5)
+        lock = json.load(stream)
+except (OSError, ValueError):
+    sys.exit(5)
+skills = lock.get("skills") if isinstance(lock, dict) else None
+sys.exit(4 if isinstance(skills, dict) and "iphone-use" in skills else 3)
+PY_LOCK
+    case "$rc" in
+        3) ;; # An ordinary completed install already removed the floating entry.
+        4) warn "preserving $file: iphone-use lock entry has no installer transaction ownership proof" ;;
+        *) warn "preserving $file: unsafe or unreadable skills lock; no file or backup was changed" ;;
+    esac
+    return 0
+}
+
 remove_owned_app() {
     local path="$1"
     local expected_path="$2"
@@ -1334,6 +1451,13 @@ state_unknown_entries() {
                     printf '%s\n' "$entry"
                 fi
                 ;;
+            remote)
+                # Remote-access configuration and helper state
+                # (`iphone-use remote`), removed in step 5.
+                if [ -L "$entry" ] || [ ! -d "$entry" ]; then
+                    printf '%s\n' "$entry"
+                fi
+                ;;
             runner)
                 # The installer-owned runner sources live in the default
                 # instance's state directory only.
@@ -1365,7 +1489,7 @@ state_unknown_entries() {
             runner-relay.log|runner-relay.pid|\
             runner-mjpeg-relay.log|runner-mjpeg-relay.pid|\
             runner-agent.log|runner-setup-status.json|runner-setup-status.json.lock|\
-            runner-product.json|runner-product-build.log|\
+            runner-installed-v1|IPhoneUseRunner_wifi.xctestrun|runner-product.json|runner-product-build.log|\
             runner-product-build.repair.log|runner-retry-state.v1|\
             runner-xcode-compat.xcconfig|runner-relay.log.?*|\
             .runner-product.*|runner-retry-state.v1.new.*|\
@@ -1714,6 +1838,7 @@ if [ "$DAEMON_RUNTIME_CLEAN" = "1" ]; then
     [ "$DAEMON_ARTIFACTS_CLEAN" = "0" ] || remove_agent_mcp_entries
     if [ "$INSTANCE_NAME" = default ]; then
         [ "$DAEMON_ARTIFACTS_CLEAN" = "0" ] || remove_cli_link || DAEMON_ARTIFACTS_CLEAN=0
+        [ "$DAEMON_ARTIFACTS_CLEAN" = "0" ] || remove_agent_skill
     elif [ "$DAEMON_ARTIFACTS_CLEAN" = "1" ] && [ -d "$APP_PARENT" ] && [ ! -L "$APP_PARENT" ]; then
         if [ "$DRY_RUN" = "1" ]; then
             plan "remove empty directory $APP_PARENT"
@@ -1785,6 +1910,8 @@ if [ "$FAILED" = "0" ] \
     # Device runner build products (per instance). Only reached once the
     # runner itself is verified stopped.
     remove_tree "$STATE_DIR/runner-build" "$STATE_DIR/runner-build" "$STATE_DIR"
+    # Remote-access configuration, tokens and helper state (`iphone-use remote`).
+    remove_tree "$STATE_DIR/remote" "$STATE_DIR/remote" "$STATE_DIR"
     # The runner sources install.sh lays down are shared by every instance:
     # removed with the default instance, and only when no named instance
     # remains to build from them.
@@ -1796,6 +1923,8 @@ if [ "$FAILED" = "0" ] \
         fi
     fi
     for state_name in \
+        runner-installed-v1 \
+        IPhoneUseRunner_wifi.xctestrun \
         runner-product.json \
         runner-product-build.log \
         runner-product-build.repair.log \

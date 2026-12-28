@@ -36,7 +36,7 @@ cargo build --release -p iphone-use-mcp
 |---|---|---|
 | `IPHONE_USE_URL` | `http://127.0.0.1:44321` | Base URL of the daemon |
 | `IPHONE_USE_TOKEN` | _(none)_ | Bearer token / password (omit for open-mode daemons) |
-| `IPHONE_USE_MCP_TOOLS` | `all` | Which tools are listed and callable: `all`, `readonly`, or a comma list of tool names (see [Tool profiles](#tool-profiles-and-annotations)) |
+| `IPHONE_USE_MCP_TOOLS` | `all` | Which tools are listed and callable: `all`, `core`, `readonly`, or a comma list of tool names (see [Tool profiles](#tool-profiles-and-annotations)) |
 | `IPHONE_USE_MCP_TOKEN` | _(none)_ | With `--listen`: the bearer token HTTP clients must send; required for a non-loopback address (see [MCP over HTTP](#mcp-over-http)) |
 | `IPHONE_USE_MCP_PREWARM` | `0` | Set `1` to opt into phone pre-warming on MCP startup/status. Discovery does not contact the daemon by default. |
 
@@ -118,7 +118,10 @@ that connect to a URL rather than spawn a process, or run on another machine.
 - **Sessions.** Each MCP session has its own handler and presents its own
   phone owner, `<owner>-<n>` (`IPHONE_USE_OWNER`, else `mcp-<pid>`), so two
   connected agents never share one lease: the second is refused with
-  `phone_owned` while the first drives.
+  `phone_owned` while the first drives. A person's remote viewer (the iOS
+  app, the `/phone` page) takes no lease; for a few seconds after each of
+  their gestures control calls answer `human_active` (nothing sent), which
+  the client waits out and resends for up to about 15 s.
 - `IPHONE_USE_URL`, `IPHONE_USE_TOKEN`, `IPHONE_USE_MCP_TOOLS` and
   `IPHONE_USE_MCP_STRUCTURED` apply as for stdio. Ctrl-C stops the server.
 
@@ -156,7 +159,7 @@ IPHONE_USE_TOKEN="$TOKEN" "$MCP" flow run \
   examples/flows/search-spotlight.json --input 'query=咖啡'
 ```
 
-Flow v1 uses the same step objects as `phone_run_steps`:
+Flow v1 uses the same step objects as `phone_run_steps` (except the snapshot-bound `set_value`, which flows and suites refuse):
 
 ```json
 {
@@ -317,25 +320,28 @@ carries a `registry.hint` to save it as a flow, and a failed `phone_flow_run` na
 
 | Tool | Arguments | Description |
 |---|---|---|
-| `phone_status` | — | Query backend, canonical target, `drivable`, device-runner readiness, lifecycle, and recovery hints |
+| `phone_status` | `fields?` | Query backend, canonical target, `drivable`, device-runner readiness, lifecycle, and recovery hints |
 | `phone_capabilities` | — | What this build supports for the configured backend, and whether the phone can be driven now. Read-only: wakes nothing, takes no owner lease |
 | `phone_metrics` | `limit?` | Latest performance aggregates for this client on the selected instance: recorded HTTP calls, p50/p95, batching, unknown outcomes and losses. Default 5 runs per section, max 20, shared 12 KiB row budget; omissions are explicit. No phone connection or lease. |
 | `phone_reconnect` | `wait_secs?` (1–300) | Restart the daemon-managed device runner once; with `wait_secs`, return when drivable, blocked (`setup_blocked_on`) or timed out, else poll `phone_status`; never changes backend or target |
 | `phone_hold` | `secs` | Keep the phone through a bounded human-in-the-loop pause (a PIN, a code): the idle watchdog does not release it for `secs` (0 clears, max 14400) |
+| `phone_request_control` | `action`, `request_id?` | Request, yield, decline or cancel a 60-second handoff. Only the controller may yield. |
 | `phone_release_owner` | — | Release this session's owner lease when the task is done |
 | `phone_login` | `item?`, `user?`, `submit?`, `code_via?`, `code_from?` | Sign the app on screen in from the user's own vault entry (bitwarden-use), inside the daemon; the password never reaches the model |
-| `phone_screenshot` | `max_side?`, `overlay?` | Capture current screen → PNG image content; `overlay=true` draws each interactive element's frame and `phone_elements` index on it |
+| `phone_ocr` | — | Read normalized Vision text boxes from a fresh screenshot, without requesting an accessibility tree or returning an image. |
+| `phone_screenshot` | `max_side?`, `overlay?`, `inline?` | With `inline:false` return only path, width and height. The last eight files per instance are temporary and removed on normal MCP exit. By default capture current screen → PNG image content; `overlay=true` draws each interactive element's frame and `phone_elements` index on it |
 | `phone_instances` | — | List installed local instances and bounded read-only status; never reconnects or claims a phone. |
 | `phone_home_layout` | `page?` | Read all home pages, Dock, folder pages and widget stacks without UI input. `page` selects one zero-based page. Page indexes include hidden/Focus-filtered pages and differ from visible page-control numbers. Grid positions are derived from reported icon order and widget spans; `positions_complete=false` / null positions mean unknown. No pixel coordinates or layout restore. Requires a paired physical target reachable through usbmuxd; obeys private holds. |
-| `phone_elements` | `query?`, `limit?`, `ocr?`, `include_hidden?` | The UI as a flattened element list — prefer over screenshots for reasoning. `query` keeps rows whose label/identifier/value/placeholder contain the text; `limit` caps the rows. Kept rows keep their index and the snapshot, so taps still work. `include_hidden=true` expands off-screen/not-drawn rows with original indexes and a `hidden` marker instead of the five-label summary; scroll them into view and read again before acting. The 200-row / 32 KiB text budget still applies. `ocr=auto` adds text read from pixels (Vision) when the tree has no interactive rows, `ocr=force` always; those rows are listed under the tree with `phone_tap` coordinates |
-| `phone_tap` | `x`, `y` (0–1), `observe?` | Single tap at normalized position |
+| `phone_elements` | `query?`, `limit?`, `selector?`, `ocr?`, `include_hidden?`, `scope?`, `since?`, `read_mode?`, `max_depth?`, `max_nodes?` | The UI as a flattened element list — prefer over screenshots for reasoning. `query` keeps rows whose label/identifier/value/placeholder contain the text; `limit` caps the rows. Kept rows keep their index and the snapshot, so taps still work. Duplicate targets include normalized `bounds=[x,y,w,h]` in text and `normalized_bounds` in full structured results, derived from returned rect and screen dimensions. `include_hidden=true` expands off-screen/not-drawn rows with original indexes and a `hidden` marker instead of the five-label summary; scroll them into view and read again before acting. The 200-row / 32 KiB text budget still applies. `ocr=auto` adds text read from pixels (Vision) when the tree has no interactive rows, `ocr=force` always; those rows are listed under the tree with `phone_tap` coordinates |
+| `phone_tap` | `x`, `y` (0–1), `observe?`, `confirm_checkout?` | Single tap at normalized position. With daemon `IPHONE_USE_CHECKOUT_TAP_GUARD=1`, visible purchase cues or an incomplete current tree refuse raw taps. `confirm_checkout=true` requires explicit user authorization of this actual action; use snapshot-bound elements to close paywalls. The tap step in `phone_run_steps` accepts the same flag. |
 | `phone_tap_element` | `element`, `snapshot`, `observe?` | Snapshot-bound indexed tap; stale trees are rejected without tapping |
+| `phone_tap_text` | `text`, `observe?` | Tap one exact OCR line with at least 90% confidence, twice confirmed in the same position. The existing checkout guard stays on. |
 | `phone_tap_label` | `label`, `observe?` | Exact-label tap; requires one unique match and sends nothing on ambiguity |
 | `phone_scroll` | `x`, `y`, `dx`, `dy`, `observe?` | Scroll-wheel gesture; negative `dy` scrolls content up |
-| `phone_type` | `text` or `continue_token`, `clear?`, `budget_ms?`, `observe?` | Type Unicode; bounded input may return a single-use original-field continuation |
+| `phone_type` | `text` or `continue_token`, `clear?`, `budget_ms?`, `submit?`, `observe?` | Type Unicode; bounded input may return a single-use original-field continuation. `submit=true` (also on the `type` step) presses Return once after the focused field reads back as the text; `submit_withheld` means it was not pressed: check the screen, then `phone_key` `return` |
 | `phone_key` | `name`, `observe?` | Named key: `return`, `escape`, `space`, `tab`, `delete`, `up`, `down`, `left`, `right` |
-| `phone_shortcut` | `name`, `observe?` | System shortcut: `home`, `spotlight`, `save_screenshot`, `volume_up`, `volume_down`. Screenshot requests require a capable Runner and an independent saved-image check. Volume requires a physical device and a capable Runner; ACK confirms the request, not the volume level. Do not replay uncertain presses. App Switcher is unsupported |
-| `phone_run_steps` | `steps`, `observe?` | Run up to 24 guarded action/wait steps in one MCP call; includes long-press/swipe/drag (`points` supports 2–16 stops with `dwell_ms`, travel `duration_ms` per segment, total hold/travel/dwell <= 10s), strict `tap_locator`, bundle-id `launch_app`, `open_url` (links; non-http schemes need `IPHONE_USE_ALLOW_URL_SCHEMES` on the daemon), `alert`, `picker`, `perform` (toggle a switch, adjust a slider), full preflight, one device lock, and first-failure stop |
+| `phone_shortcut` | `name`, `observe?` | System shortcut: `home`, `spotlight`, `lock`, `switcher` (App Switcher, needs a hardware bridge), `save_screenshot`, `volume_up`, `volume_down`. `lock` turns off and locks the screen without post-lock observation. Screenshot requests require a capable Runner and an independent saved-image check. Volume requires a physical device and a capable Runner; ACK confirms the request, not the volume level. Do not replay uncertain presses. Without a bridge, `switcher` is refused with `needs_hardware_bridge` |
+| `phone_run_steps` | `steps`, `observe?` | Run up to 24 guarded action/wait steps in one MCP call; includes long-press/swipe/drag (`points` supports 2–16 stops with `dwell_ms`, travel `duration_ms` per segment, total hold/travel/dwell <= 10s), strict `tap_locator`, bundle-id `launch_app`, `open_url` (links; non-http schemes need `IPHONE_USE_ALLOW_URL_SCHEMES` on the daemon), `alert`, `picker`, `perform` (toggle a switch, adjust a slider), `set_value` (replace an ordinary field's text by `element`+`snapshot`; password fields refused), `keyboard_dismiss_only`, full preflight, one device lock, and first-failure stop |
 | `phone_jev_run` | `goal`, `app?`, `max_steps?` | Hand a whole goal to the fast on-phone agent; returns `done` / `blocked` with its step history |
 | `phone_flow_list` | `category?`, `app?`, `verified?`, `detail?` | Installed registry flows, one row each (id · risk · compat · inputs — description); `detail=true` for every field. Check this before exploring an app step by step |
 | `phone_flow_info` | `id` | One flow's metadata, inputs, and step templates (never runtime values) |
@@ -353,13 +359,29 @@ carries a `registry.hint` to save it as a flow, and a failed `phone_flow_run` na
 | `phone_install_app` | `path?` \| `url?`, `fresh?` | Install an `.ipa`/`.app` from a path on the daemon's Mac or an https URL (≤ 2 GB); `fresh=true` uninstalls first. Apps in `IPHONE_USE_BLOCKED_APPS` are refused |
 | `phone_app_notes` | `bundle`, `text?` | Per-app notes kept by the daemon across sessions: read without `text`, replace with it (Markdown, ≤ 16 KB). Also shown in the `registry` block when the agent enters the app |
 
+For heavy screens, `phone_elements(read_mode="bounded", scope="interactive")`
+sends a native depth/node-capped source request first (defaults 8 / 500; configurable
+with `max_depth` 1–16 and `max_nodes` 1–1500). It is a text-only partial diagnostic
+view, not complete action evidence or a delta baseline. `scope` alone filters
+after reading. `since` and `scope="changed"` apply to ordinary complete reads.
+See [bounded reads](../../docs/agent-reference.md#bounded-element-reads-for-heavy-screens).
+
+Canvas flows can place an `assert_image` step before a coordinate action:
+`{"kind":"assert_image","expect":{"reference_png":"<base64 PNG>","region":[x,y,w,h],"min_similarity":0.98}}`.
+It checks one fresh screenshot's fixed normalized region; no full image is
+returned. `image_mismatch` and `image_unreadable` stop before the next input and
+retain earlier delivery receipts. References must be opaque/detailed PNG crops
+(at most 48 KiB base64 and 1 megapixel); configure the threshold and region to
+distinguish the intended menu from alternate layouts. See [canvas image
+preconditions](../../docs/agent-reference.md#canvas-image-preconditions).
+
 ### Tool profiles and annotations
 
 Every tool carries MCP `annotations`: `readOnlyHint`, `openWorldHint`, and for
 tools that act, `destructiveHint` and `idempotentHint`. Clients that honour
 them can auto-approve the read-only ones and confirm the rest. The read-only
 set is `phone_status`, `phone_capabilities`, `phone_apps`, `phone_screen`,
-`phone_screen_frame`, `phone_screenshot`, `phone_elements`, `phone_home_layout`, `phone_crashes`,
+`phone_screen_frame`, `phone_screenshot`, `phone_ocr`, `phone_elements`, `phone_home_layout`, `phone_crashes`,
 `phone_metrics`, `phone_flow_list` and `phone_flow_info`. `phone_flow_draft` is non-read-only in
 normal discovery because its optional `save_as` writes a new local file. The
 `readonly` profile retains its read-only draft mode: discovery marks it read-only
@@ -371,6 +393,7 @@ handler. Neither mode sends phone input.
 | Value | Listed and callable |
 |---|---|
 | `all` (default) | every tool |
+| `core` | every tool except the six developer tools (`phone_logs`, `phone_crashes`, `phone_record`, `phone_install_app`, `phone_set_location`, `phone_app_notes`): the whole driving surface, minus the schemas an ordinary session never uses |
 | `readonly` | the read-only set above plus `phone_flow_draft` without `save_as`: observation and draft reads, with no phone actions or file writes |
 | `phone_status,phone_elements,phone_tap` | exactly the named tools (`phone_screen` brings `phone_screen_frame` along for the panel); unknown names are reported on stderr and ignored |
 
@@ -396,7 +419,7 @@ programs.** Both describe the same result.
   as JSON. `phone_flow_run` returns `ok · flow X · N steps completed`,
   `FAILED flow X: …` or `UNKNOWN outcome for flow X`, plus outputs, verify and
   diagnosis. `phone_status` and `phone_capabilities` return the JSON itself
-  (cut at 8 KiB). `phone_screenshot` returns an **image** block.
+  (cut at 8 KiB). `phone_screenshot` returns an **image** block by default. Use `phone_status({"fields":["drivable","hint"]})` for compact polling. Missing keys return null.
 * **`structuredContent` is slim by default.** It holds the top-level fields a
   program branches on (`ok`, `outcome`, `retry_safe`, `error`, `failed_step`,
   `completed`, `applied_actions`, `snapshot`, …) and `summary`, which is the
@@ -519,6 +542,60 @@ are loaded only for a parsed loopback URL matching the selected LaunchAgent's
 port and without URL userinfo. An explicit remote URL/token keeps its configured
 transport; a different local port requires its own explicit credentials.
 
-`phone_read_value` reads one exact identifier/label as a bounded full AX value,
+`phone_read_value` reads `element` + `snapshot` from `phone_elements` or one exact
+identifier/label as a bounded full AX value. Use one target mode at a time.
+Indexed reads verify the current complete tree and unique live bounds; stale
+references or ambiguous candidates refuse, including duplicate/unlabeled fields
+whose identity cannot be established. Read again after a stale result. It reads
 without focusing the field or claiming a lease. Completeness is explicit; secure
 fields and unsupported Runners refuse. The value appears once in tool text.
+
+Password fields refuse `phone_type` and `type` steps with
+`secure_field_use_set_value`. Use `phone_login` for an existing-account login
+from the user's vault. For signup, change-password or other non-login password
+entry, use `phone_hold(secs=120, private=true)` and let the user enter it.
+Wait for the user to explicitly confirm completion, then clear the hold with
+`phone_hold(secs=0)` before resuming screen reads. Timer expiry is not confirmation;
+if entry is still in progress, renew the private hold without reading the screen.
+The `phone_run_steps` `set_value` step refuses password fields with
+`secure_field_use_phone_login` before anything is written, and the MCP server
+sends it only to a daemon whose `GET /agent/capabilities` reports
+`supported.set_value_refuse_secure: true` (otherwise `set_value_unsupported`,
+nothing sent). Only HTTP `POST /agent/input` with `type: "set_value"` writes a
+password field. Do not tap password characters on the on-screen keyboard.
+
+`key` is accepted for `name` in `phone_key` and the `key` step, and
+`bundle_id` for `bundle` in the `launch_app` step (not both at once).
+
+`phone_apps()` with no `query` lists the selected phone's installed inventory.
+Use no `country` or `limit` for that listing; `source` may be omitted or
+`installed`. With `query`, search and its source/country/limit options behave
+as before. Listing does not wake the Runner or claim ownership.
+
+The historical daemon authentication limiter's plain-text `429 too many
+attempts` reply is a pre-dispatch refusal: action and batch tools report
+`auth_rate_limited`, `outcome: "not_sent"`, `retry_safe: true`, and
+`retry_after_secs`. Arbitrary proxy/Runner 429 responses retain their own
+verdict or an unknown outcome; status alone does not authorize replay.
+
+Default MCP owners carry public process correlation (boot/PID namespace, PID,
+start stamp) in addition to their owner name. Updated macOS/Linux daemons can
+reclaim verified local leases after process exit or PID reuse without guessing
+from a PID alone. Foreign/legacy identities and OS-inspection failures retain
+normal lease rules. Active private handoffs defer reclamation; the process
+reaper does not clear holds, privacy, or restart the Runner. Restart both MCP
+and daemon after upgrading to register correlation for new leases.
+
+### Observation and handoff
+
+Start a separate MCP process with `IPHONE_USE_OBSERVER=1` for status, screen, elements, screenshot and OCR reads without automatic reconnect or prewarm. Other tool calls return `observer_not_controller`. Normal authentication and screen privacy still apply.
+
+From a regular session, call `phone_request_control(action="request")` when another session owns the phone. The current owner can read `phone_status.control_request` and call the same tool with `action="yield"` or `"decline"` and the exact `request_id`. The requester can cancel with that ID. Requests expire after 60 seconds. Confirm ownership and read a fresh snapshot before driving.
+
+For slow screens try `phone_elements(read_mode="bounded")`. The `phone_reconnect(wait_secs=...)` budget includes the transition request. On an unconfirmed transition poll `phone_status` and wait for `drivable=true` before input. Do not repeat the transition blindly.
+
+## 修订记录
+
+| 修订时间 | 修订摘要 |
+| --- | --- |
+| 2026-12-28 16:46:41 +0800 | 合入 v0.39.1 正式版文档；保留本地安全加固、无线重连及安装迁移约束，实际验收见本轮升级记录。 |

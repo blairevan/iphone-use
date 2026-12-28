@@ -16,6 +16,13 @@ can take the id over.
 
 The relay runs on Cloudflare Workers, with one Durable Object per phone.
 
+## Screen sharing between two phones
+
+Phone Use Remote's screen sharing (two iPhones, no Mac) uses this relay as it is: the sharing phone's
+app, then its broadcast extension, holds the `/t/<id>` tunnel, and the viewing phone sends its requests
+to `/p/<id>/share/…`. Bodies and video are end-to-end encrypted with a key from the invite QR code, so
+the relay forwards bytes it cannot read. The app's relay field accepts your own deployment.
+
 ## Deploy your own
 
 You need a Cloudflare account. The free plan is enough to try the relay;
@@ -41,7 +48,63 @@ iphone-use setup-app --instance <controlled phone> --connect-to <controlling pho
 ```
 
 For a daemon on a Mac, set `IPHONE_USE_RELAY_URL=https://<your relay>` in its
-environment. It then logs `relay tunnel open: https://<your relay>/p/<id>`.
+environment. It then logs `relay tunnel open: https://<your relay>/p/0123…`;
+the id is cut short there because whoever has it can reach the phone's sign-in
+page. The full address is in `relay-identity.json` in the daemon's state
+directory (`"id"`), or in the log at `RUST_LOG=server::relay_client=debug`.
+
+## Accounts (optional)
+
+The relay also keeps the device list that lets a person's own signed-in phones and Macs find each
+other without QR codes (design: [docs/design/accounts.md](../docs/design/accounts.md)). It does not
+run an identity provider: it trusts access tokens from one OpenID Connect issuer, set in
+`wrangler.toml` `[vars]`:
+
+| Var | Meaning |
+| --- | --- |
+| `OIDC_ISSUER` | Issuer URL. Leave it empty to run without accounts (the `/v1/devices` routes then answer 404). |
+| `OIDC_APP_CLIENT_ID` | Client the iPhone app uses: authorization code + PKCE + refresh token, redirect `iphoneuse://oauth/callback`. |
+| `OIDC_CLI_CLIENT_ID` | Client `iphone-use login --account` uses on a Mac: device code grant (RFC 8628) + refresh token. |
+| `OIDC_AUDIENCES` | Optional, comma separated. Accepted `aud` values; defaults to the two clients. |
+| `OIDC_TENANT` | Optional. When set, the token's `tid` claim must match it. |
+| `OIDC_SCOPES` | Optional, default `openid profile email`. |
+| `ACCOUNT_URL` / `ACCOUNT_DELETE_URL` | Optional. The account page, and an endpoint the app calls with `DELETE` to delete the account. |
+
+Put both clients in one realm or tenant so `sub` is the same person on the phone and on the Mac.
+It needs discovery, JWKS (RS256 or ES256), PKCE and the device code grant, and access tokens whose
+`aud` contains the client id or whose `azp` equals it. Tested end to end with
+[cloudflare-sso](https://github.com/leeguooooo/cloudflare-sso); Keycloak, Authentik or Zitadel should
+fit those rules but have not been tried. Then point the app at your relay (Settings › Account › Server) and run
+`iphone-use login --relay https://your-relay` on the Mac.
+
+Clients read everything they need from `GET /.well-known/iphone-use`. The device list lives in the
+`Account` Durable Object, one per account; `npm test` runs the token and device-list tests.
+
+## One origin per phone (optional)
+
+The path form `https://<relay>/p/<id>/…` puts every phone on one origin, so
+browsers share cookies and storage between phones. The relay also answers the
+host form `https://<id>.<relay>/…`, which gives each phone its own origin. The
+daemon learns which form was used from `x-forwarded-prefix` (`/p/<id>` or `/`)
+and scopes its cookie `Path` to it.
+
+To turn the host form on for your deployment:
+
+1. Add a wildcard DNS record for the relay's host, proxied through Cloudflare:
+   `*.iphone-use-relay.example.com` (CNAME to the relay's host, or AAAA `100::`).
+2. Add a zone route for it in `wrangler.toml` next to the existing one:
+   `{ pattern = "*.iphone-use-relay.example.com/*", zone_name = "example.com" }`
+   (a wildcard is a route, not a `custom_domain`).
+3. Certificates: Cloudflare's Universal SSL only covers one wildcard level at
+   the zone apex (`*.example.com`). A relay at `relay.example.com` needs a
+   certificate for `*.relay.example.com`: Advanced Certificate Manager or
+   Total TLS. A relay at the zone apex, or on `<name>.workers.dev`, does not
+   get a second-level wildcard either, so give it its own hostname.
+4. `npx wrangler deploy`, then `curl https://<id>.<relay>/agent/status`.
+
+Only an id of 32 lowercase hex characters fits in a hostname. Daemons make
+such ids since this form exists; a phone with an older base64url id keeps
+working on the path form and keeps its id.
 
 ## Cost
 
@@ -59,10 +122,24 @@ Check the current prices on Cloudflare's pricing page.
 
 ## Limits
 
-- Request bodies are capped at 1 MB, and each phone can have 32 requests in
-  flight.
-- A phone has 30 s to start answering a request.
+- Request bodies are capped at 1 MB (checked against `Content-Length` before
+  the body is read). Each phone can have 32 requests waiting for its first
+  byte and 96 in flight in all, long-lived answers (a live picture) included.
+- A phone has 30 s to start answering a request. When that passes, or the
+  client goes away, the relay tells the phone to stop (`cancel`) and drops
+  anything the phone still sends for that request.
+- Request ids are random; one never names a request that is in flight or was
+  cancelled a moment ago, even after the phone's object was evicted and
+  restarted.
+- The relay sets `x-forwarded-proto`, `x-forwarded-host`, `x-forwarded-prefix`
+  and `x-forwarded-for` itself and drops any the client sent.
 - TLS ends at Cloudflare, so the relay can see the traffic it passes along.
   Run your own relay if that matters to you.
 - The daemon's web pages assume they are served from `/`, so use the native
   app through a relay, not the browser page.
+
+## 修订记录
+
+| 修订时间 | 修订摘要 |
+| --- | --- |
+| 2026-12-28 16:46:41 +0800 | 合入 v0.39.1 正式版文档；保留本地安全加固、无线重连及安装迁移约束，实际验收见本轮升级记录。 |

@@ -41,6 +41,9 @@ done
 case "$IDENTITY" in
     *"Developer ID Application"*)
         SIGN_FLAGS=(--options runtime --timestamp)
+        if [[ -n "${IPHONE_USE_SIGNING_KEYCHAIN:-}" ]]; then
+            SIGN_FLAGS+=(--keychain "$IPHONE_USE_SIGNING_KEYCHAIN")
+        fi
         echo "Developer ID identity: signing with hardened runtime + secure timestamp"
         ;;
     *)
@@ -58,7 +61,10 @@ esac
 # executable.
 LEGACY_LAUNCH_BINARY="$APP/Contents/MacOS/iphone-use-legacy-launch"
 [ -f "$LEGACY_LAUNCH_BINARY" ] || LEGACY_LAUNCH_BINARY=""
-for binary in "$MCP_BINARY" ${LEGACY_LAUNCH_BINARY:+"$LEGACY_LAUNCH_BINARY"} "$DAEMON_BINARY"; do
+# The Tailscale helper (remote access) is nested code as well.
+TAILNET_BINARY="$APP/Contents/MacOS/iphone-use-tailnet"
+[ -f "$TAILNET_BINARY" ] || TAILNET_BINARY=""
+for binary in "$MCP_BINARY" ${LEGACY_LAUNCH_BINARY:+"$LEGACY_LAUNCH_BINARY"} ${TAILNET_BINARY:+"$TAILNET_BINARY"} "$DAEMON_BINARY"; do
     echo "Signing binary: $binary ..."
     codesign \
         --force \

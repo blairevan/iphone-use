@@ -36,7 +36,7 @@ final class RunnerTests: XCTestCase {
   /// The one session id this runner hands out; any id is accepted in session paths.
   static let sessionID = UUID().uuidString
   static let systemVersion = UIDevice.current.systemVersion
-  let elements = ElementRegistry()
+  let elements = ElementRegistry(processOf: { IPURBridge.pid(forAXElement: $0) })
   var inputBinding: String?
   /// Holds off Auto-Lock while the daemon says the phone is in use (`POST /wda/keepawake`).
   let keepAwake = KeepAwake()
@@ -117,14 +117,93 @@ final class RunnerTests: XCTestCase {
     #endif
   }
 
+  func testAXTimeoutProbe() throws {
+    serveEnded = true
+    #if !targetEnvironment(simulator)
+    throw XCTSkip("owned Simulator snapshot timeout probe only")
+    #else
+    let env = ProcessInfo.processInfo.environment
+    guard let runID = env["IPU_AX_TIMEOUT_PROBE_RUN_ID"], UUID(uuidString: runID) != nil else {
+      throw XCTSkip("requires an explicit snapshot timeout probe run")
+    }
+    _ = IPURBridge.installQuiescenceBypass()
+    let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    func write(_ name: String, _ data: [String: Any]) throws {
+      var data = data; data["run_id"] = runID
+      try JSONSerialization.data(withJSONObject: data, options: [.sortedKeys]).write(to: docs.appendingPathComponent(name), options: .atomic)
+    }
+    let app = XCUIApplication(bundleIdentifier: "com.leeguoo.iphone-use.snapshot-fixture")
+    app.launchArguments = [runID]
+    app.launch()
+    XCTAssertTrue(app.staticTexts["snapshot-probe-ready"].waitForExistence(timeout: 10))
+    for phase in 0...1 {
+      if phase == 1 { app.activate() }
+      let pid = IPURBridge.pid(for: app)
+      guard pid > 0, let element = IPURBridge.activeApplicationElement(forPID: pid),
+            IPURBridge.pid(forAXElement: element) == pid else { XCTFail("owned fixture AX root unavailable"); return }
+      var config: [String: Any] = ["baseline": true]
+      if phase == 1 {
+        config = IPURBridge.configureAXTimeout(5)
+        XCTAssertEqual(config["remote_acknowledged"] as? Bool, true)
+        XCTAssertEqual(config["client_matches"] as? Bool, true)
+      }
+      try write("ax-ready-\(phase).json", ["phase":phase, "pid":Int(pid), "config":config])
+      let trigger = docs.appendingPathComponent("ax-trigger-\(phase).json")
+      let deadline = ProcessInfo.processInfo.systemUptime + 40
+      while !FileManager.default.fileExists(atPath: trigger.path) && ProcessInfo.processInfo.systemUptime < deadline {
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+      }
+      let triggerBody = try JSONSerialization.jsonObject(with: Data(contentsOf: trigger)) as? [String: Any]
+      guard triggerBody?["run_id"] as? String == runID else { XCTFail("stale fault trigger"); return }
+      let started = ProcessInfo.processInfo.systemUptime
+      let tree = IPURBridge.runnerTree(forAXElement: element, maxDepth: 8, maxNodes: 500,
+        extensionCallLimit: 0, rememberKey: nil, includeElements: false, budgetMs: 1500)
+      let elapsed = (ProcessInfo.processInfo.systemUptime - started) * 1000
+      XCUIDevice.shared.press(.home)
+      IPURBridge.invalidateRequestCache()
+      let recoveryStart = ProcessInfo.processInfo.systemUptime
+      var recovered: [String: Any] = [:]
+      if let system = IPURBridge.systemApplicationElement() {
+        recovered = IPURBridge.runnerTree(forAXElement: system, maxDepth: 2, maxNodes: 50,
+          extensionCallLimit: 0, rememberKey: nil, includeElements: false, budgetMs: 1500)
+      }
+      try write("ax-result-\(phase).json", ["phase":phase, "pid":Int(pid), "config":config,
+        "snapshot_ms":elapsed, "snapshot_ok":tree[IPURTreeOkKey] ?? false,
+        "snapshot_error":tree[IPURTreeErrorKey] ?? NSNull(), "budget_exhausted":tree[IPURTreeBudgetExhaustedKey] ?? false,
+        "recovery_ms":(ProcessInfo.processInfo.systemUptime-recoveryStart)*1000,
+        "recovery_ok":recovered[IPURTreeOkKey] ?? false])
+    }
+    #endif
+  }
+
+  var axTimeoutConfiguration: [String: Any] = ["supported": false]
+
   func testServe() throws {
+    // Installation UUID only. A reinstall gets a different container even
+    // when the app's bundle identifier and marketing version stay the same.
+    #if !targetEnvironment(simulator)
+    let host = Bundle.main.bundleURL
+    let folder = host.deletingLastPathComponent()
+    if host.lastPathComponent == "iPhoneUse-Runner.app",
+       folder.deletingLastPathComponent().lastPathComponent == "Application",
+       let installation = UUID(uuidString: folder.lastPathComponent) {
+      NSLog("ipu-runner: installation-id=%@", installation.uuidString)
+    }
+    #endif
     let patched = IPURBridge.installQuiescenceBypass()
     NSLog("ipu-runner: quiescence bypass installed on %@", patched.joined(separator: ", "))
     NSLog("ipu-runner: private AX client %@, event synthesis %@",
           IPURBridge.axClient() == nil ? "MISSING" : "available",
           IPURBridge.eventSynthesisAvailable() ? "available" : "MISSING")
 
-    let environment = ProcessInfo.processInfo.environment
+    // Per-Runner XCTest process only. The remote setter must acknowledge;
+    // unsupported SDKs retain their existing behavior and report that fact.
+    axTimeoutConfiguration = IPURBridge.configureAXTimeout(5)
+    NSLog("ipu-runner: AX timeout configured=%d", axTimeoutConfiguration["client_matches"] as? Bool == true ? 1 : 0)
+    let supplied = ProcessInfo.processInfo.environment
+    let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    let pairing = try RunnerConnectBack.resolve(supplied, home: home)
+    let environment = try pairing?.startEnvironment(home: home) ?? supplied
     let port = environment["IPU_RUNNER_PORT"].flatMap { UInt16($0) } ?? Self.defaultPort
     // Never logged: only whether there is one.
     let auth = RunnerAuth(token: environment["IPU_RUNNER_TOKEN"])
@@ -134,10 +213,20 @@ final class RunnerTests: XCTestCase {
           : "required, but no IPU_RUNNER_TOKEN was given: every request will be refused")
     let expectation = XCTestExpectation(description: "ipu-runner serves until /shutdown")
     serveExpectation = expectation
+    let expiry = pairing.map { _ in
+      Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] timer in
+        if RunnerDaemon.connectBackIdle != false {
+          timer.invalidate()
+          self?.serveExpectation?.fulfill()
+        }
+      }
+    }
+    defer { expiry?.invalidate() }
 
     let server = try RunnerHTTPServer(
       port: port,
       auth: auth,
+      loopbackOnly: pairing != nil,
       inlineHandler: { [weak self] request in self?.inlineResponse(request) },
       captureHandler: { [weak self] request in self?.captureResponse(request) },
       mainHandler: { [weak self] request in
@@ -159,7 +248,7 @@ final class RunnerTests: XCTestCase {
     let mjpegPort = environment["IPU_RUNNER_MJPEG_PORT"].flatMap { UInt16($0) } ?? Self.defaultMJPEGPort
     if mjpegPort > 0 {
       do {
-        let mjpeg = try RunnerMJPEGServer(port: mjpegPort, auth: auth)
+        let mjpeg = try RunnerMJPEGServer(port: mjpegPort, auth: auth, loopbackOnly: pairing != nil)
         mjpeg.start()
         self.mjpeg = mjpeg
       } catch {
@@ -292,7 +381,7 @@ final class RunnerTests: XCTestCase {
     let synthesis = IPURBridge.eventSynthesisAvailable()
     var value: [String: Any] = [
       "ready": axClient,
-      "capabilities": ["axClient": axClient, "eventSynthesis": synthesis],
+      "capabilities": ["axClient": axClient, "eventSynthesis": synthesis, "axTimeout": axTimeoutConfiguration],
       "message": axClient
         ? "iphone-use native runner is ready to accept commands"
         : "iphone-use native runner is up but cannot read the screen (accessibility client unavailable)",
@@ -400,7 +489,32 @@ final class RunnerTests: XCTestCase {
   struct Foreground {
     let element: AnyObject?
     let pid: Int32
+    /// Why nothing was proven (votes and hosted-scan outcome), for the refusal message.
+    var diagnostic: String? = nil
     var bundleID: String? { IPURBridge.bundleID(forPID: pid) }
+
+    func checkedElement() throws -> AnyObject? {
+      guard pid > 0 else {
+        let detail = diagnostic.map { " (\($0))" } ?? ""
+        throw RunnerError(status: 409, code: "foreground_unproven",
+          message: "the visible foreground application could not be proven from distributed screen hits; no application tree was returned\(detail)")
+      }
+      if let element, IPURBridge.pid(forAXElement: element) != pid {
+        throw RunnerError(status: 409, code: "foreground_unproven",
+          message: "the AX root belongs to another process; no application tree was returned")
+      }
+      return element
+    }
+
+    func checkedApplication() throws -> XCUIApplication {
+      _ = try checkedElement()
+      let candidate = application
+      guard IPURBridge.pid(for: candidate) == pid else {
+        throw RunnerError(status: 409, code: "foreground_unproven",
+          message: "the fallback application does not match the proven foreground process; no application tree was returned")
+      }
+      return candidate
+    }
 
     /// An XCUIApplication for public-API fallbacks: the monitored instance for the pid, else one
     /// built from the bundle id, else SpringBoard.
@@ -421,13 +535,14 @@ final class RunnerTests: XCTestCase {
 
   private func resolveForeground() -> Foreground {
     var pid: Int32 = 0
-    // The probe point (screen size, so an orientation read) only matters when several apps are
-    // active; the bridge asks for it then.
+    // The bridge derives distributed probes from this screen centre. A
+    // proven result is reused only within the current request, until invalidation.
     let element = timed("ActiveApps") {
       IPURBridge.foregroundApplicationElement(probePoint: { self.timed("Orientation") { self.screenCenter() } }, pid: &pid)
     }
     if let sheet = timed("ViewService", { viewServiceOverlay(foregroundPID: pid) }) { return sheet }
-    return Foreground(element: element as AnyObject?, pid: pid)
+    return Foreground(element: element as AnyObject?, pid: pid,
+      diagnostic: pid > 0 ? nil : IPURBridge.lastForegroundDiagnostic())
   }
 
   /// A system view service presenting over the foreground app (the in-app Safari or web sign-in
@@ -466,29 +581,75 @@ final class RunnerTests: XCTestCase {
 
   // MARK: - /source
 
+  // A mismatched, partial landscape tree is never enough for a locator.
+  // Try one independent complete read for small trees only, within the same
+  // proven foreground process. A failed retry leaves the original partial.
+  func landscapeTree(_ tree: [String: Any], target: Foreground, bounded: Bool,
+                     includeElements: Bool, allowRetry: Bool = true) -> [String: Any] {
+    let screen = windowSizePoints()
+    guard let raw = tree[IPURTreeRootKey],
+          let root = ScreenOrientation.landscapeRoot(raw, screen: screen) else { return tree }
+    var corrected = tree
+    corrected[IPURTreeRootKey] = root
+    guard allowRetry, ScreenOrientation.canRetryLandscape(
+      truncated: tree[IPURTreeTruncatedKey] as? Bool == true,
+      nodes: tree[IPURTreeNodeCountKey] as? Int ?? 0, bounded: bounded,
+      exhausted: tree[IPURTreeBudgetExhaustedKey] as? Bool == true),
+      let app = try? target.checkedApplication() else { return corrected }
+    var snapshot: XCUIElementSnapshot?
+    IPURBridge.performWithoutQuiescence(app) { snapshot = try? app.snapshot() }
+    guard let snapshot, IPURBridge.pid(for: app) == target.pid, windowSizePoints() == screen else { return corrected }
+    let alternate = IPURBridge.runnerTree(forSnapshot: snapshot as AnyObject,
+      maxNodes: Self.defaultMaxNodes, includeElements: includeElements)
+    guard alternate[IPURTreeOkKey] as? Bool == true, alternate[IPURTreeTruncatedKey] as? Bool == false,
+          alternate[IPURTreeRootKey] != nil else { return corrected }
+    var result = landscapeTree(alternate, target: target, bounded: bounded,
+      includeElements: includeElements, allowRetry: false)
+    result["landscapeXCUI"] = true
+    return result
+  }
+
   func source(_ request: HTTPRequest) throws -> HTTPResponse {
+    // Query limits are clamped to the defaults (64 levels / 5000 nodes), the same caps the
+    // element-subtree route enforces: a larger ask walks the whole AX tree of a long list and
+    // has killed the runner before.
+    // Explicit limits must constrain native work too: XCUI snapshot() takes
+    // the full hierarchy before its serializer applies maxNodes.
+    let explicitBounds = request.query["max_depth"] != nil || request.query["max_nodes"] != nil
+    let sourceStarted = ProcessInfo.processInfo.systemUptime
+    let sourceBudgetMs = explicitBounds ? 2000 : 8000
     let explicitDepth = request.query["max_depth"].flatMap { Int($0) }
-    let maxDepth = max(1, explicitDepth ?? Self.defaultMaxDepth)
-    let maxNodes = max(1, request.query["max_nodes"].flatMap { Int($0) } ?? Self.defaultMaxNodes)
+    let maxDepth = min(Self.defaultMaxDepth, max(1, explicitDepth ?? Self.defaultMaxDepth))
+    let maxNodes = min(Self.defaultMaxNodes, max(1, request.query["max_nodes"].flatMap { Int($0) } ?? Self.defaultMaxNodes))
     // An explicit depth is honoured as asked: no frontier re-rooting past it.
     let extensionCalls = request.query["extension_calls"].flatMap { Int($0) }
       ?? (explicitDepth == nil ? Self.defaultExtensionCalls : 0)
     let forceXCUI = request.query["backend"] == "xcui"
     let target = foreground()
+    let provenElement = try target.checkedElement()
 
     var privateError: String?
-    if !forceXCUI, let element = target.element {
-      let tree = IPURBridge.runnerTree(
+    if !forceXCUI, let element = provenElement {
+      let remainingMs = sourceBudgetMs - Int((ProcessInfo.processInfo.systemUptime - sourceStarted) * 1000)
+      guard remainingMs > 0 else {
+        throw RunnerError.failed("source_work_budget_exhausted; no native snapshot was requested after foreground resolution")
+      }
+      let rawTree = IPURBridge.runnerTree(
         forAXElement: element,
         maxDepth: maxDepth,
         maxNodes: maxNodes,
         extensionCallLimit: extensionCalls,
-        rememberKey: target.pid > 0 ? String(target.pid) : nil
+        rememberKey: target.pid > 0 ? String(target.pid) : nil,
+        includeElements: false, budgetMs: remainingMs
       )
+      let tree = landscapeTree(rawTree, target: target, bounded: explicitBounds, includeElements: false,
+        allowRetry: ProcessInfo.processInfo.systemUptime - sourceStarted < 1)
       if (tree[IPURTreeOkKey] as? Bool) == true, let root = tree[IPURTreeRootKey] {
-        var headers = treeHeaders(tree, backend: "private-ax", pid: target.pid)
+        var headers = treeHeaders(tree, backend: tree["landscapeXCUI"] as? Bool == true ? "xcui-snapshot" : "private-ax", pid: target.pid)
         let scanStarted = Date()
-        if let alert = alertBesideTree(
+        if (tree[IPURTreeBudgetExhaustedKey] as? Bool) != true,
+           (ProcessInfo.processInfo.systemUptime - sourceStarted) * 1000 < Double(sourceBudgetMs),
+           let alert = alertBesideTree(
           root as? [String: Any], pid: target.pid, scanSpringBoard: request.query["alert_scan"] == "1") {
           headers["X-IPU-Alert"] = alert
           headers["X-IPU-Alert-Ms"] = String(Int(Date().timeIntervalSince(scanStarted) * 1000))
@@ -496,10 +657,22 @@ final class RunnerTests: XCTestCase {
         return .value(root, headers: headers)
       }
       privateError = tree[IPURTreeErrorKey] as? String ?? "private AX snapshot failed"
-      NSLog("ipu-runner: private AX snapshot failed, falling back to XCUI snapshot: %@", privateError!)
+      if (tree[IPURTreeTimedOutKey] as? Bool) == true {
+        throw RunnerError.failed("source_ax_timeout; no further depth retry or XCUI fallback was requested")
+      }
+      if (tree[IPURTreeBudgetExhaustedKey] as? Bool) == true {
+        throw RunnerError.failed("source_work_budget_exhausted; no further native snapshot or XCUI fallback was requested")
+      }
     }
 
-    let application = target.application
+    guard !explicitBounds else {
+      throw RunnerError.failed("bounded_source_unavailable; no unbounded XCUI snapshot was requested")
+    }
+    guard (ProcessInfo.processInfo.systemUptime - sourceStarted) * 1000 < Double(sourceBudgetMs) else {
+      throw RunnerError.failed("source_work_budget_exhausted; no XCUI fallback was requested")
+    }
+    if let privateError { NSLog("ipu-runner: private AX snapshot failed, falling back to XCUI snapshot: %@", privateError) }
+    let application = try target.checkedApplication()
     var snapshot: XCUIElementSnapshot?
     var snapshotError: Error?
     IPURBridge.performWithoutQuiescence(application) {
@@ -517,7 +690,7 @@ final class RunnerTests: XCTestCase {
     guard (tree[IPURTreeOkKey] as? Bool) == true, let root = tree[IPURTreeRootKey] else {
       throw RunnerError.failed(tree[IPURTreeErrorKey] as? String ?? "snapshot serialization failed")
     }
-    return .value(root, headers: treeHeaders(tree, backend: "xcui-snapshot", pid: target.pid))
+    return .value(ScreenOrientation.landscapeRoot(root, screen: windowSizePoints()) ?? root, headers: treeHeaders(tree, backend: "xcui-snapshot", pid: target.pid))
   }
 
   /// The system-alert answer for the screen a tree read just described, so the daemon need not
@@ -610,6 +783,7 @@ final class RunnerTests: XCTestCase {
       "X-IPU-Depth": "\(tree[IPURTreeDepthKey] ?? 0)",
       "X-IPU-Truncated": ((tree[IPURTreeTruncatedKey] as? Bool) == true) ? "1" : "0",
       "X-IPU-Tree-Complete": ((tree[IPURTreeTruncatedKey] as? Bool) == false) ? "1" : "0",
+      "X-IPU-Snapshot-Budget-Exhausted": ((tree[IPURTreeBudgetExhaustedKey] as? Bool) == true) ? "1" : "0",
       "X-IPU-Extension-Calls": "\(tree[IPURTreeExtensionCallsKey] ?? 0)",
       "X-IPU-Pid": "\(pid)",
     ]

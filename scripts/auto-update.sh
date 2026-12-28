@@ -184,6 +184,10 @@ cmd_run() {
     if [ -f "$DISABLED_MARKER" ] && [ "$force" = 0 ]; then
         log "skip: disabled ($DISABLED_MARKER; 'auto-update.sh enable' turns it back on)"; return 0
     fi
+    # launchd does not read shell profiles: `launchctl setenv USE_NO_AUTOUPDATE 1` reaches the job.
+    if [ -n "${USE_NO_AUTOUPDATE:-}" ] && [ "$force" = 0 ]; then
+        log "skip: USE_NO_AUTOUPDATE is set"; return 0
+    fi
     local lock="$STATE_DIR/auto-update.lock"
     if ! mkdir "$lock" 2>/dev/null; then
         log "skip: another auto-update is running (lock $lock)"; return 0

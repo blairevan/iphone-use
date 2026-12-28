@@ -3,7 +3,7 @@
   iphone-use — remote-control web client  (web/index.html)
   ==========================================================
   Served at /phone (auth-gated).
-  WebDriverAgent only: H.264 via WebCodecs (/agent/h264) when the browser can
+  Runner only: H.264 via WebCodecs (/agent/h264) when the browser can
   decode it, else MJPEG (/agent/mjpeg); /agent/screenshot stills as fallback
   + cookie-authenticated POST /control (one JSON action per gesture, ACKed)
   Touch: Pointer Events → normalized [0,1] content-rect coords
@@ -982,6 +982,12 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>
         <span class="lbl">搜索</span><kbd>S</kbd>
       </button>
+      <!-- Shown only when status names a hardware bridge (`hardware`): the
+           runner cannot open the App Switcher, the bridge presses Home twice. -->
+      <button id="btnSwitcher" class="tbtn" title="App 切换器（经硬件桥）" type="button" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="7" width="5" height="10" rx="1.2"/><rect x="9.5" y="5" width="5" height="14" rx="1.2"/><rect x="16.5" y="7" width="5" height="10" rx="1.2"/></svg>
+        <span class="lbl">切换器</span>
+      </button>
     </div>
     <div class="tb-section" role="group" aria-labelledby="tbhInput">
       <span class="tb-heading" id="tbhInput">输入</span>
@@ -1195,7 +1201,7 @@
 
 <script>
 /* ================================================================
-   iphone-use — WebDriverAgent client
+   iphone-use — runner client
    Contract legend:
      [TOUCH] Pointer Events  [iOS] Safari notes  [v1] parity affordance
    ================================================================ */
@@ -1240,6 +1246,8 @@ const I18N_EN = {
   '手机': 'Phone',
   '回到主屏幕 (H 或 ⌘⇧H)': 'Go to Home Screen (H or ⌘⇧H)',
   'Spotlight 搜索 (S 或 ⌘⇧S)': 'Spotlight search (S or ⌘⇧S)',
+  'App 切换器（经硬件桥）': 'App Switcher (through the hardware bridge)',
+  '切换器': 'Switcher',
   '搜索': 'Search',
   '输入': 'Input',
   '输入一段文字 (K)': 'Type some text (K)',
@@ -1428,7 +1436,7 @@ const I18N_EN = {
   '会锁屏 · 自动解锁': 'Will lock · auto-unlock',
   '{tag}：{text}': '{tag}: {text}',
   '锁屏提示：{tag}': 'Lock screen notice: {tag}',
-  '设备实时画面暂不可用 — 每 2.5 秒刷新，仍可点按操作': 'Live screen unavailable — refreshing every 2.5 s; you can still tap',
+  '设备实时画面暂不可用 — 每 {secs} 秒刷新，仍可点按操作': 'Live screen unavailable — refreshing every {secs} s; you can still tap',
   '设备实时画面正在连接…': 'Connecting the live screen…',
   '正在获取设备状态…': 'Getting device status…',
   '正在重新连接设备…': 'Reconnecting the device…',
@@ -1602,6 +1610,7 @@ const I18N_EN = {
   '已清空这次录制': 'Recording cleared',
   '已返回主屏幕': 'Went to Home Screen',
   '已打开搜索': 'Opened search',
+  '已打开 App 切换器': 'Opened the App Switcher',
   '发送中…': 'Sending…',
   '输入失败，文字已保留': 'Typing failed; your text is kept',
   '文字已变成运行参数；刚才输入的原文没有保存': 'Text became a run input; what you typed was not saved',
@@ -1652,8 +1661,8 @@ const I18N_EN = {
   '收起': 'Less',
   '按 ⌘V 把剪贴板粘贴到手机': 'Press ⌘V to paste the clipboard on the phone',
   '按 Ctrl+V 把剪贴板粘贴到手机': 'Press Ctrl+V to paste the clipboard on the phone',
-  '{owner} 正在操作{suffix}': '{owner} is driving{suffix}',
-  '{owner} 持有这台手机的操作租约；在它松手或租约到期前，这里的点按会被拒绝（不会执行）。': '{owner} holds this phone’s control lease; until it lets go or the lease expires, taps from here are refused (not run).',
+  'Agent {owner} 正在操作{suffix}': 'Agent {owner} is operating{suffix}',
+  'Agent {owner} 正在操作这台手机。你的点按照常执行，执行后 agent 会先停几秒、重新看屏幕。': 'Agent {owner} is operating this phone. Your taps still go through; the agent then pauses for a few seconds and re-reads the screen.',
   'Wi-Fi 隧道': 'Wi-Fi tunnel',
   '外部': 'External',
   '局域网': 'LAN',
@@ -1729,6 +1738,23 @@ const DIRECT_CONTROL_MAX_QUEUE = 4;
 const DIRECT_CONTROL_MAX_AGE_MS = 2000;
 const RECONNECT_REQUEST_TIMEOUT_MS = 15000;
 const RECONNECT_COOLDOWN_MS = 3000;
+// Who this browser is to the daemon (X-Phone-Owner): one id per browser
+// profile, generated once. The daemon reads the `web-` + 12 hex shape as a
+// person's viewer (crates/server/src/http.rs is_human_viewer, #522): its /control
+// taps take no owner lease and an agent's lease never refuses them; a flow run
+// from this page (/agent/actions) still takes the lease under this name.
+// The daemon accepts 1–64 printable ASCII characters without quotes.
+const WEB_OWNER = (() => {
+  const KEY = 'iphone_use_owner';
+  const fresh = () => 'web-' + Array.from(crypto.getRandomValues(new Uint8Array(6)), b => b.toString(16).padStart(2, '0')).join('');
+  try {
+    const stored = localStorage.getItem(KEY);
+    if (/^web-[0-9a-f]{12}$/.test(stored || '')) return stored;
+    const id = fresh();
+    localStorage.setItem(KEY, id);
+    return id;
+  } catch { return fresh(); }
+})();
 
 /* ── DOM refs ─────────────────────────────────────────────────── */
 const videoArea      = document.getElementById('videoArea');
@@ -2355,7 +2381,7 @@ function syncDeviceIdentity(status) {
 }
 
 /* ── Device status ───────────────────────────────────────────────
-   The phone is served only over WebDriverAgent: H.264 or MJPEG (with
+   The phone is served only over the runner: H.264 or MJPEG (with
    screenshot stills as fallback) for video and cookie-authenticated POST /control for
    input, each gesture explicitly acknowledged. */
 const STATUS_REQUEST_TIMEOUT_MS = 8000;
@@ -2453,6 +2479,7 @@ async function pollAgentMode() {
     syncPrivateCover(s);
     syncLockNotice(s);
     syncDeviceIdentity(s);
+    document.getElementById('btnSwitcher').hidden = !s.hardware;
 
     updateMjpegActivityFromStatus(s, polledStreamId);
     const directPageVisible = document.visibilityState === 'visible';
@@ -2532,9 +2559,17 @@ const h264Frame = document.getElementById('h264Frame');
 const MJPEG_RETRY_BASE_MS = 5000;
 const MJPEG_RETRY_MAX_MS = 30000;
 const MJPEG_FRAME_FRESH_MS = 8000;
-// Screenshot fallback refreshes every 2.5s. Three missed refreshes are enough
-// to treat its retained image as historical rather than safe control context.
+// Screenshot fallback refreshes every STILL_POLL_MS (2.5 s, or 0.4 s behind a
+// buffered tunnel). 8 s without a refresh is enough to treat its retained
+// image as historical rather than safe control context.
 const STILL_FRAME_FRESH_MS = 8000;
+// Cloudflare quick tunnels (*.trycloudflare.com) hold a streamed response
+// until it ends, so the H.264/MJPEG stream never arrives there: skip it and
+// poll stills quickly instead (see crates/server/src/remote.rs).
+const STREAMS_BUFFERED = /\.trycloudflare\.com$/i.test(location.hostname);
+const STILL_POLL_MS = STREAMS_BUFFERED ? 400 : 2500;
+// The interval as people read it ("2.5" / "0.4"), for the metrics and overlay.
+const STILL_POLL_SECS = String(STILL_POLL_MS / 1000);
 const STILL_REQUEST_TIMEOUT_MS = 7000;
 let directFeedActive = false;
 let stillsTimer = null, stillsStartTimer = null;
@@ -2696,7 +2731,8 @@ async function fetchStill(generation = stillsGeneration) {
   stillsAbortController = controller;
   const timeout = setTimeout(() => controller.abort(), STILL_REQUEST_TIMEOUT_MS);
   try {
-    const r = await fetch(BASE + '/agent/screenshot?t=' + Date.now(), {
+    const size = STREAMS_BUFFERED ? '&max_side=800' : '';
+    const r = await fetch(BASE + '/agent/screenshot?t=' + Date.now() + size, {
       cache: 'no-store',
       signal: controller.signal,
     });
@@ -2721,7 +2757,7 @@ async function fetchStill(generation = stillsGeneration) {
       stillFrame.onload = () => setScreenAspect(stillFrame.naturalWidth, stillFrame.naturalHeight);
       stillFrame.src = next;
       if (!mjpegLive) stillFrame.classList.add('active');
-      olSub.textContent = t('设备实时画面暂不可用 — 每 2.5 秒刷新，仍可点按操作');
+      olSub.textContent = t('设备实时画面暂不可用 — 每 {secs} 秒刷新，仍可点按操作', { secs: STILL_POLL_SECS });
       syncDirectFrameFreshness();
     }
   } catch (_) {
@@ -2743,7 +2779,7 @@ function startSnapshotFallback(generation) {
   ) return;
   if (!stillsTimer) {
     void fetchStill(generation);
-    stillsTimer = setInterval(() => void fetchStill(generation), 2500);
+    stillsTimer = setInterval(() => void fetchStill(generation), STILL_POLL_MS);
   }
 }
 function stopSnapshotPolling() {
@@ -3073,6 +3109,10 @@ function startMjpegAttempt(generation) {
     !directFeedActive ||
     backendStatus?.mode !== 'agent'
   ) return;
+  if (STREAMS_BUFFERED) {
+    startSnapshotFallback(generation);
+    return;
+  }
   clearMjpegAttempt();
   stopH264Stream();
   mjpegFrame.classList.remove('active');
@@ -3261,6 +3301,9 @@ window.addEventListener('pagehide', () => {
   cancelStatusPoll();
   setDirectControlReady(false);
   stopStills();
+  // The lease this page took with its taps is not released here: /agent/owner
+  // is a bearer-only route and the page holds a cookie. It lapses on its own
+  // (300 s), the same as the iOS app's lease.
 });
 window.addEventListener('pageshow', () => {
   if (document.visibilityState === 'visible') {
@@ -3420,7 +3463,7 @@ function syncDirectControlAvailability() {
   if (unavailable && elementPanel.classList.contains('open')) {
     closeElementPanel({ restoreFocus: false });
   }
-  for (const id of ['btnHome', 'btnSearch', 'btnGrid', 'btnElements', 'btnKeyboard', 'btnPaste']) {
+  for (const id of ['btnHome', 'btnSearch', 'btnSwitcher', 'btnGrid', 'btnElements', 'btnKeyboard', 'btnPaste']) {
     const control = document.getElementById(id);
     if (control) control.disabled = unavailable;
   }
@@ -3467,6 +3510,7 @@ function sendDirectControl(obj) {
         headers: {
           'Content-Type': 'application/json',
           'X-Phone-Control': '1',
+          'X-Phone-Owner': WEB_OWNER,
         },
         body: JSON.stringify({
           ...obj,
@@ -5271,6 +5315,7 @@ flowRun.addEventListener('click', async () => {
       headers: {
         'Content-Type': 'application/json',
         'X-Phone-Control': '1',
+        'X-Phone-Owner': WEB_OWNER,
       },
       body: JSON.stringify({
         steps: batchSteps,
@@ -5347,6 +5392,9 @@ document.getElementById('btnHome').addEventListener('click', () => {
 });
 document.getElementById('btnSearch').addEventListener('click', () => {
   void runShortcut('spotlight', t('已打开搜索'));
+});
+document.getElementById('btnSwitcher').addEventListener('click', () => {
+  void runShortcut('switcher', t('已打开 App 切换器'));
 });
 
 const btnGrid = document.getElementById('btnGrid');
@@ -5659,6 +5707,7 @@ function elementFailureText(error) {
     case 'runner_source_timeout':
       return t('读取控件超时，请保持 iPhone 解锁和亮屏');
     case 'runner_source_failed':
+    case 'runner_unreachable':
     case 'runner_not_configured':
       return t('当前无法读取 iPhone 控件，请检查设备连接');
     default:
@@ -5994,14 +6043,18 @@ function noteOwnerRefusal(result) {
   syncOwnerBadge({ owner: lastOwnerRefusal.owner, owner_lease_remaining_secs: lastOwnerRefusal.owner_lease_remaining_secs });
 }
 function syncOwnerBadge(status) {
-  const owner = typeof status?.owner === 'string' ? status.owner.trim() : '';
+  let owner = typeof status?.owner === 'string' ? status.owner.trim() : '';
+  // A person's viewer (this page, another browser, the iOS app) is not an
+  // agent: viewer taps take no lease and an agent's lease never blocks them
+  // (#522). The badge only says an agent is driving too.
+  if (owner === WEB_OWNER || owner === 'ios-remote' || /^web-[0-9a-f]{12}$/.test(owner)) owner = '';
   ownerBadge.hidden = !owner;
   if (!owner) return;
   const left = Number(status.owner_lease_remaining_secs);
   const suffix = Number.isFinite(left) && left > 0
     ? ` · ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` : '';
-  setTextIfChanged(ownerBadge, t('{owner} 正在操作{suffix}', { owner, suffix }));
-  ownerBadge.title = t('{owner} 持有这台手机的操作租约；在它松手或租约到期前，这里的点按会被拒绝（不会执行）。', { owner });
+  setTextIfChanged(ownerBadge, t('Agent {owner} 正在操作{suffix}', { owner, suffix }));
+  ownerBadge.title = t('Agent {owner} 正在操作这台手机。你的点按照常执行，执行后 agent 会先停几秒、重新看屏幕。', { owner });
 }
 
 /* ── Metrics: what the picture and the controls cost right now ───── */
@@ -6053,7 +6106,7 @@ function renderMetrics() {
   } else if (mjpegFrame.classList.contains('active')) {
     parts.push(['MJPEG', '']);
   } else if (stillFrame.classList.contains('active')) {
-    parts.push([t('截图'), '2.5 s']);
+    parts.push([t('截图'), `${STILL_POLL_SECS} s`]);
   }
   if (controlRttMs != null) parts.push([t('操作'), `${Math.round(controlRttMs)} ms`]);
   else if (Number.isFinite(backendStatus?.runner_rtt_ms)) parts.push([t('设备'), `${backendStatus.runner_rtt_ms} ms`]);
@@ -6078,7 +6131,20 @@ function renderMetrics() {
     metricsEl.title = t('画面编码 · 帧率 · 点按往返时间 · 手机连接方式');
   }
 }
-setInterval(renderMetrics, 1000);
+// A hidden tab renders no frames and nobody reads the pill: skip the work,
+// and restart the fps window on return so the first visible reading does
+// not average over the whole absence.
+let metricsWereHidden = false;
+function renderMetricsOnInterval() {
+  if (document.visibilityState !== 'visible') { metricsWereHidden = true; return; }
+  if (metricsWereHidden) {
+    metricsWereHidden = false;
+    renderedFrames = 0;
+    frameRateAt = performance.now();
+  }
+  renderMetrics();
+}
+setInterval(renderMetricsOnInterval, 1000);
 
 /* ── Screen geometry follows the stream ─────────────────────────── */
 function setScreenAspect(w, h) {

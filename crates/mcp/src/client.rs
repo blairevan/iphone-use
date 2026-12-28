@@ -126,6 +126,12 @@ fn launch_agent_env_as(label: &str, key: &str) -> Option<String> {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ELEMENTS_TIMEOUT: Duration = Duration::from_secs(45);
+/// `GET /agent/ocr`: the daemon's worst case is 25 s waiting for a run in
+/// flight, then up to 20 s of capture, then at least 5 s of Vision (which may be
+/// compiling its models): 50 s. Ten more for the response, so the agent gets
+/// the daemon's answer (rows or a retryable `ocr_timeout`), not a cut
+/// connection. `phone_ocr` and both reads of `phone_tap_text` use it.
+const OCR_TIMEOUT: Duration = Duration::from_secs(60);
 /// Only for a request that asks the daemon to OBSERVE after acting.
 ///
 /// Such a request costs the action deadline plus the observation budget, and
@@ -437,6 +443,10 @@ impl DaemonClient {
         // the lease, reads and polls for attribution (task metrics, the
         // owner's last screen).
         let req = req.header("x-phone-owner", &self.owner);
+        let req = match iu_core::owner_process::current_header(&self.owner) {
+            Some(identity) => req.header(iu_core::owner_process::HEADER, identity),
+            None => req,
+        };
         let req = match self.call_kind {
             Some(kind) => req.header("x-agent-call", kind),
             None => req,
@@ -549,9 +559,7 @@ impl DaemonClient {
             .header("x-phone-control", "1")
             .header(header::CONTENT_TYPE, "application/json")
             .body(serde_json::json!({ "secs": secs, "private": private }).to_string());
-        let resp = req.send().await?;
-        let resp = check_status(resp).await?;
-        Ok(resp.text().await?)
+        send_control(req).await?.into_text()
     }
 
     /// `POST /agent/prewarm {"reason":…}` — ask the daemon to start bringing
@@ -572,11 +580,15 @@ impl DaemonClient {
 
     /// `POST /agent/owner {"release":true}` — hand the phone lease back.
     pub async fn release_owner(&self) -> anyhow::Result<String> {
+        self.owner_message(serde_json::json!({"release":true})).await
+    }
+
+    pub async fn owner_message(&self, message: serde_json::Value) -> anyhow::Result<String> {
         let req = self
             .auth(self.http().post(self.url("/agent/owner")))
             .header("x-phone-control", "1")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(r#"{"release":true}"#);
+            .body(message.to_string());
         let resp = req.send().await?;
         let resp = check_status(resp).await?;
         Ok(resp.text().await?)
@@ -604,8 +616,14 @@ impl DaemonClient {
         country: Option<&str>,
         limit: Option<usize>,
     ) -> anyhow::Result<DaemonResponse> {
-        let mut params: Vec<(&str, String)> = vec![("query", query.to_string())];
-        if let Some(source) = source {
+        let list_installed = query.trim().is_empty();
+        if list_installed {
+            anyhow::ensure!(matches!(source, None | Some("auto" | "installed")) && country.is_none() && limit.is_none(),
+                "without query, phone_apps lists the installed inventory; omit country/limit and use source=installed or omit source");
+        }
+        let mut params: Vec<(&str, String)> = if list_installed { Vec::new() }
+            else { vec![("query", query.to_string())] };
+        if let Some(source) = source.filter(|_| !list_installed) {
             params.push(("source", source.to_string()));
         }
         if let Some(country) = country {
@@ -667,7 +685,7 @@ impl DaemonClient {
             .header(header::CONTENT_TYPE, "application/json")
             .timeout(Duration::from_secs(60))
             .body(body.to_string());
-        read_response(request.send().await?).await
+        send_control(request).await
     }
 
     /// `POST /agent/input` with the daemon's structured result kept.
@@ -684,12 +702,32 @@ impl DaemonClient {
             .await
     }
 
+    /// An older daemon ignores `submit`, types the text and answers ok, so the
+    /// caller would believe it was sent. Refuse before anything is typed.
+    async fn submit_refusal(&self, submits: bool) -> Option<DaemonResponse> {
+        if !submits {
+            return None;
+        }
+        let (error, hint) = match self.capabilities().await {
+            Ok(response) if response.json.as_ref()
+                .is_some_and(|json| json["supported"]["text_submit"].as_bool() == Some(true)) => return None,
+            Ok(response) if response.status.is_success() => ("submit_unsupported",
+                "This daemon does not know submit, so nothing was typed. Update iphone-use, or type without submit, check the screen and send key return."),
+            _ => ("capabilities_unavailable",
+                "GET /agent/capabilities did not answer, so nothing was typed. Try again once the daemon answers."),
+        };
+        Some(DaemonResponse::not_sent(error, hint))
+    }
+
     /// Observed action envelope, including a single-use text continuation.
     pub async fn input_value_observed(
         &self,
         action: &serde_json::Value,
         observe: bool,
     ) -> anyhow::Result<DaemonResponse> {
+        if let Some(refusal) = self.submit_refusal(action["submit"] == true).await {
+            return Ok(refusal);
+        }
         let path = if observe {
             self.observed_input_path()
         } else {
@@ -714,7 +752,7 @@ impl DaemonClient {
         } else if !typing.is_zero() {
             req = req.timeout(REQUEST_TIMEOUT + typing);
         }
-        let response = read_response(req.send().await?).await?;
+        let response = send_control(req).await?;
         self.remember_snapshot(response.json.as_ref());
         Ok(response)
     }
@@ -727,7 +765,7 @@ impl DaemonClient {
             .header("x-phone-control", "1")
             .header(header::CONTENT_TYPE, "application/json")
             .body(action.to_string());
-        read_response(req.send().await?).await
+        send_control(req).await
     }
 
     /// `POST /agent/actions`, keeping the response rather than raising it.
@@ -758,6 +796,11 @@ impl DaemonClient {
         body: &serde_json::Value,
         flow_run: bool,
     ) -> anyhow::Result<DaemonResponse> {
+        let submits = body["steps"].as_array()
+            .is_some_and(|steps| steps.iter().any(|step| step["action"]["submit"] == true));
+        if let Some(refusal) = self.submit_refusal(submits).await {
+            return Ok(refusal);
+        }
         let mut req = self
             .auth(self.http().post(self.url("/agent/actions")))
             .timeout(ACTIONS_TIMEOUT + actions_text_allowance(body))
@@ -767,7 +810,7 @@ impl DaemonClient {
         if flow_run {
             req = req.header("x-phone-flow-run", "1");
         }
-        let response = read_response(req.send().await?).await?;
+        let response = send_control(req).await?;
         // An observed batch ends on a new screen: the next observed tap
         // diffs against it, not against the screen before the batch.
         self.remember_snapshot(response.json.as_ref());
@@ -783,6 +826,11 @@ impl DaemonClient {
         body: Option<&serde_json::Value>,
     ) -> anyhow::Result<DaemonResponse> {
         self.request_json_within(method, path, body, REQUEST_TIMEOUT).await
+    }
+
+    /// `GET /agent/ocr` with the OCR deadline.
+    pub async fn ocr(&self) -> anyhow::Result<DaemonResponse> {
+        self.request_json_within(reqwest::Method::GET, "/agent/ocr", None, OCR_TIMEOUT).await
     }
 
     /// `POST /agent/input {"type":"install",…}`: [`Self::request_json`] with
@@ -822,6 +870,9 @@ impl DaemonClient {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(body.to_string());
         }
+        if mutation {
+            return send_control(req).await;
+        }
         read_response(req.send().await?).await
     }
 
@@ -845,7 +896,7 @@ impl DaemonClient {
             .header("x-phone-control", "1")
             .header(header::CONTENT_TYPE, "application/json")
             .body(body.to_string());
-        let response = read_response(req.send().await?).await?;
+        let response = send_control(req).await?;
         self.remember_snapshot(response.json.as_ref());
         Ok(response)
     }
@@ -944,11 +995,35 @@ impl DaemonClient {
         &self, query: Option<&str>, limit: Option<usize>, ocr: Option<&str>,
         selector: Option<&iu_core::element_selector::ElementSelector>,
     ) -> anyhow::Result<String> {
+        self.elements_with_options(query,limit,ocr,selector,&iu_core::element_read::Options::default()).await
+    }
+
+    pub async fn elements_with_options(
+        &self, query:Option<&str>, limit:Option<usize>, ocr:Option<&str>,
+        selector:Option<&iu_core::element_selector::ElementSelector>, options:&iu_core::element_read::Options,
+    )->anyhow::Result<String> {
+        options.validate().map_err(anyhow::Error::msg)?;
         let mut path = elements_path(query, limit, ocr);
         if let Some(selector) = selector {
             let mut url = reqwest::Url::parse(&format!("http://daemon{path}"))?;
             url.query_pairs_mut().append_pair("selector", &serde_json::to_string(selector)?);
             path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+        }
+        if options.scope.is_some()||options.since.is_some()||options.read_mode.is_some()||options.max_depth.is_some()||options.max_nodes.is_some() {
+            let mut url=reqwest::Url::parse(&format!("http://daemon{path}"))?;
+            for (key,value) in [("scope",options.scope.as_deref()),("since",options.since.as_deref()),("read_mode",options.read_mode.as_deref())] {
+                if let Some(value)=value {url.query_pairs_mut().append_pair(key,value);}
+            }
+            for (key,value) in [("max_depth",options.max_depth),("max_nodes",options.max_nodes)] {
+                if let Some(value)=value {url.query_pairs_mut().append_pair(key,&value.to_string());}
+            }
+            path=format!("{}?{}",url.path(),url.query().unwrap_or_default());
+        }
+        if options.read_mode.as_deref()==Some("bounded") {
+            let mut url=reqwest::Url::parse(&format!("http://daemon{path}"))?;
+            let pairs:Vec<_>=url.query_pairs().filter(|(key,_)|key!="image").map(|(key,value)|(key.into_owned(),value.into_owned())).collect();
+            url.set_query(None);url.query_pairs_mut().extend_pairs(pairs);
+            path=format!("{}?{}",url.path(),url.query().unwrap_or_default());
         }
         self.elements_at(&path, selector).await
     }
@@ -1002,9 +1077,7 @@ impl DaemonClient {
             .header("x-phone-control", "1")
             .header(header::CONTENT_TYPE, "application/json")
             .body(r#"{"mode":"agent"}"#);
-        let resp = req.send().await?;
-        let resp = check_status(resp).await?;
-        Ok(resp.text().await?)
+        send_control(req).await?.into_text()
     }
 
 
@@ -1045,7 +1118,7 @@ impl DaemonClient {
             // the ordinary 30s is how a caller stops knowing what happened.
             req = req.timeout(OBSERVE_TIMEOUT);
         }
-        let response = read_response(req.send().await?).await?;
+        let response = send_control(req).await?;
         self.remember_snapshot(response.json.as_ref());
         Ok(response)
     }
@@ -1113,6 +1186,14 @@ pub struct DaemonResponse {
 }
 
 impl DaemonResponse {
+    /// A request this client refused before anything left it.
+    fn not_sent(error: &str, hint: &str) -> Self {
+        let json = serde_json::json!({
+            "ok": false, "error": error, "outcome": "not_sent", "retry_safe": true, "hint": hint,
+        });
+        Self { status: reqwest::StatusCode::CONFLICT, body: json.to_string(), json: Some(json), too_large: false }
+    }
+
     /// Whether the daemon reports the call as successful.
     ///
     /// A 2xx alone is not enough: the daemon answers `200 {"ok":false,…}` for
@@ -1186,6 +1267,41 @@ impl DaemonResponse {
     /// hashing what they actually saw, or recognising the legacy plain-text
     /// acknowledgement. Use [`Self::preview`] for anything shown to a person
     /// or a model.
+    /// How long to wait before resending a call the daemon refused because a
+    /// person is operating the phone (`human_active`, nothing sent).
+    pub fn human_active_wait(&self) -> Option<Duration> {
+        if self.error_code() != Some("human_active") || self.retry_safe() != Some(true) {
+            return None;
+        }
+        let ms = self.json.as_ref().and_then(|json| json.get("retry_after_ms"))
+            .and_then(serde_json::Value::as_u64).unwrap_or(1_000);
+        Some(Duration::from_millis(ms))
+    }
+
+    /// The refusal after waiting a person out in vain, saying so plainly.
+    fn with_person_operating(mut self, waited: Duration) -> Self {
+        if let Some(json) = self.json.as_mut().and_then(serde_json::Value::as_object_mut) {
+            json.insert("waited_ms".into(), serde_json::json!(waited.as_millis() as u64));
+            json.insert("hint".into(), serde_json::json!(format!(
+                "a person is operating the phone through a remote viewer; still busy after waiting {} s. Nothing was sent. Try again later, then re-read the screen.",
+                waited.as_secs())));
+            self.body = serde_json::Value::Object(json.clone()).to_string();
+        }
+        self
+    }
+
+    /// A 2xx body as text, else the daemon's answer as an error (like
+    /// `check_status`).
+    fn into_text(self) -> anyhow::Result<String> {
+        if self.status.is_success() {
+            return Ok(self.body);
+        }
+        let mut chars = self.body.trim().chars();
+        let mut body: String = chars.by_ref().take(MAX_ERROR_BODY_CHARS).collect();
+        if chars.next().is_some() { body.push('…'); }
+        Err(DaemonHttpError { status: self.status, body }.into())
+    }
+
     pub fn body(&self) -> &str {
         &self.body
     }
@@ -1227,7 +1343,25 @@ impl DaemonResponse {
             Some(false) => "retry_safe=false".to_string(),
             None => "retry_safe=unknown (do not resend automatically)".to_string(),
         });
-        format!("{}: {}", parts.join(" "), self.preview())
+        // Keep the dispatch verdict even in the compact form. Partial text
+        // and batch receipts must retain their per-step recovery details.
+        if matches!(self.error_code(), Some("runner_pre_dispatch_failed" | "outcome_unknown" | "runner_failed_after_dispatch"))
+            && self.outcome().is_some() && self.json.as_ref().is_some_and(|v|
+                ["steps","remaining_text","replacement","app_lifecycle","batch_outcome"].iter().all(|k| v.get(*k).is_none()))
+            && std::env::var("IPHONE_USE_MCP_STRUCTURED").as_deref() != Ok("full")
+        {
+            let hint = self.json.as_ref().and_then(|v| v["hint"].as_str()).unwrap_or(
+                if self.retry_safe() == Some(true) { "Check phone_status before retrying." }
+                else { "Check the screen or receipt. Do not resend automatically." });
+            return format!("{}: {}", parts.join(" "), hint.chars().take(320).collect::<String>());
+        }
+        let mut summary = format!("{}: {}", parts.join(" "), self.preview());
+        if self.error_code() == Some("target_state_unproven") {
+            if let Some(diagnostics) = self.json.as_ref().and_then(crate::compact::target_state_diagnostics) {
+                summary.push('\n'); summary.push_str(&diagnostics);
+            }
+        }
+        summary
     }
 }
 
@@ -1239,6 +1373,8 @@ impl DaemonResponse {
 /// element tree keeps its structure.
 pub async fn read_response(resp: reqwest::Response) -> anyhow::Result<DaemonResponse> {
     let status = resp.status();
+    let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok());
     let mut resp = resp;
     let mut buffer: Vec<u8> = Vec::new();
     let mut too_large = false;
@@ -1255,6 +1391,12 @@ pub async fn read_response(resp: reqwest::Response) -> anyhow::Result<DaemonResp
     // must never be able to answer `ok:true` or `retry_safe:true`.
     let json = if too_large {
         None
+    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS && buffer == b"too many attempts" {
+        // Historical daemon auth gates send this exact plain-text response
+        // before entering a runner route. Do not infer this from status alone:
+        // an arbitrary proxy/runner 429 may follow a dispatched mutation.
+        Some(serde_json::json!({"ok":false,"error":"auth_rate_limited",
+            "outcome":"not_sent","retry_safe":true,"retry_after_secs":retry_after.unwrap_or(30)}))
     } else {
         serde_json::from_slice(&buffer).ok()
     };
@@ -1303,6 +1445,42 @@ impl std::fmt::Display for DaemonHttpError {
     }
 }
 impl std::error::Error for DaemonHttpError {}
+
+/// The longest single wait on a `human_active` refusal, and the whole budget
+/// a control call spends waiting out a person (#522).
+const HUMAN_ACTIVE_WAIT_CAP: Duration = Duration::from_secs(5);
+const HUMAN_ACTIVE_WAIT_TOTAL: Duration = Duration::from_secs(15);
+
+/// Send one control request. While a person is operating the phone through a
+/// remote viewer the daemon answers `409 human_active` with `retry_safe:true`
+/// (nothing was sent); wait `retry_after_ms` and send it again, within
+/// [`HUMAN_ACTIVE_WAIT_TOTAL`]. Any other answer is returned as it came.
+async fn send_control(request: reqwest::RequestBuilder) -> anyhow::Result<DaemonResponse> {
+    send_waiting_out_person(request, HUMAN_ACTIVE_WAIT_CAP, HUMAN_ACTIVE_WAIT_TOTAL).await
+}
+
+async fn send_waiting_out_person(
+    mut request: reqwest::RequestBuilder,
+    cap: Duration,
+    total: Duration,
+) -> anyhow::Result<DaemonResponse> {
+    // Monotonic elapsed time, refusals' round trips included: the budget is
+    // wall time, not the sum of the sleeps. A request already sent is never
+    // cancelled to keep it; the budget only decides whether to send again.
+    let started = tokio::time::Instant::now();
+    loop {
+        let again = request.try_clone();
+        let response = read_response(request.send().await?).await?;
+        let Some(wait) = response.human_active_wait() else { return Ok(response) };
+        let Some(again) = again else { return Ok(response) };
+        let left = total.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Ok(response.with_person_operating(started.elapsed()));
+        }
+        tokio::time::sleep(wait.max(Duration::from_millis(50)).min(cap).min(left)).await;
+        request = again;
+    }
+}
 
 /// Turn a non-2xx status into an `anyhow::Error` that includes the status code
 /// and response body (useful for surfacing daemon error messages to the MCP
@@ -1395,6 +1573,15 @@ pub(crate) mod tests {
     use std::sync::mpsc;
     use std::thread::JoinHandle;
 
+    #[test]
+    fn the_ocr_deadline_covers_the_daemons_whole_ocr_path() {
+        // Daemon: 25 s lane wait + 20 s capture + 5 s minimum recognition,
+        // plus room for the response.
+        let daemon_worst = Duration::from_secs(25 + 20 + 5);
+        assert!(OCR_TIMEOUT >= daemon_worst + Duration::from_secs(5), "{OCR_TIMEOUT:?}");
+        assert!(OCR_TIMEOUT > REQUEST_TIMEOUT);
+    }
+
     #[tokio::test]
     async fn selector_reply_must_acknowledge_the_requested_filter_before_caching() {
         let selector: iu_core::element_selector::ElementSelector = serde_json::from_value(
@@ -1477,6 +1664,26 @@ pub(crate) mod tests {
             }
         }
         String::from_utf8_lossy(&request).to_string()
+    }
+
+    #[test]
+    #[cfg(any(target_os="macos",target_os="linux"))]
+    fn process_headers_bind_only_this_mcp_pid_and_preserve_session_suffixes() {
+        let pid=std::process::id();
+        let own=DaemonClient::new("http://127.0.0.1:1",None).with_owner(format!("mcp-{pid}"));
+        for client in [own.clone(),own.for_session(7)] {
+            let request=client.auth(reqwest::Client::new().get("http://127.0.0.1:1/agent/status")).build().unwrap();
+            let proof=request.headers().get(iu_core::owner_process::HEADER).unwrap().to_str().unwrap();
+            let identity=iu_core::owner_process::Identity::parse(client.owner(),proof).unwrap();
+            assert_eq!(identity.pid,pid);
+            assert_eq!(Some(identity.domain.as_str()),iu_core::owner_process::domain());
+            assert!(identity.started>0);
+        }
+        for owner in ["custom-owner".to_string(),format!("mcp-{}",if pid>1 {pid-1} else {pid+1})] {
+            let client=own.clone().with_owner(owner);
+            let request=client.auth(reqwest::Client::new().get("http://127.0.0.1:1/agent/status")).build().unwrap();
+            assert!(request.headers().get(iu_core::owner_process::HEADER).is_none());
+        }
     }
 
     fn mock_daemon(status: &str, body: &str) -> (String, JoinHandle<()>) {
@@ -2218,6 +2425,75 @@ pub(crate) mod tests {
 
     /// One scripted response: status, an optional body (`None` closes the
     /// connection with the request already sent), and a delay before answering.
+    const HUMAN_ACTIVE: &str = r#"{"ok":false,"error":"human_active","outcome":"not_sent","retry_safe":true,"retry_after_ms":30}"#;
+
+    /// #522: a control call a person's gesture turned away (nothing sent) is
+    /// sent again once the person's window has passed.
+    #[tokio::test]
+    async fn a_human_active_refusal_is_waited_out_and_resent() {
+        let ok = r#"{"ok":true}"#;
+        let (url, task, requests) = mock_daemon_script(&[
+            ("409 Conflict", Some(HUMAN_ACTIVE), Duration::ZERO),
+            ("200 OK", Some(ok), Duration::ZERO),
+        ]);
+        let started = std::time::Instant::now();
+        let response = DaemonClient::new(url, None)
+            .input_value(&serde_json::json!({"type":"tap","x":0.5,"y":0.5}))
+            .await
+            .unwrap();
+        task.join().unwrap();
+        assert!(response.confirms_action(), "{}", response.body());
+        assert!(started.elapsed() >= Duration::from_millis(30), "it waited retry_after_ms");
+        let sent: Vec<String> = requests.try_iter().collect();
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|request| request.starts_with("POST /agent/input ")
+            && request.ends_with(r#"{"type":"tap","x":0.5,"y":0.5}"#)), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_person_who_keeps_driving_ends_the_wait_with_a_plain_refusal() {
+        // Each refusal takes 60 ms to arrive: the 100 ms budget is spent on
+        // round trips as well as sleeps, so only one resend fits.
+        let slow = Duration::from_millis(60);
+        let (url, task, requests) = mock_daemon_script(&[
+            ("409 Conflict", Some(HUMAN_ACTIVE), slow),
+            ("409 Conflict", Some(HUMAN_ACTIVE), slow),
+        ]);
+        let client = DaemonClient::new(url, None);
+        let request = client.auth(client.http().post(client.url("/agent/input")))
+            .header("x-phone-control", "1")
+            .body(r#"{"type":"home"}"#);
+        let started = std::time::Instant::now();
+        let response = send_waiting_out_person(request, Duration::from_millis(20), Duration::from_millis(100))
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        task.join().unwrap();
+        assert_eq!(requests.try_iter().count(), 2, "the budget counts elapsed time, not sleeps");
+        assert!(elapsed < Duration::from_millis(1_000), "{elapsed:?}");
+        assert_eq!(response.error_code(), Some("human_active"));
+        assert_eq!(response.outcome(), Some("not_sent"));
+        let json = response.json.as_ref().unwrap();
+        let waited = json["waited_ms"].as_u64().unwrap();
+        assert!((100..1_000).contains(&waited), "{json}");
+        assert!(json["hint"].as_str().unwrap().contains("a person is operating the phone"), "{json}");
+        assert!(response.body().contains("a person is operating the phone"));
+    }
+
+    /// A batch the person stopped part-way is not retry-safe: never resent.
+    #[tokio::test]
+    async fn a_partly_applied_batch_stopped_by_a_person_is_not_resent() {
+        let partial = r#"{"ok":false,"error":"human_active","outcome":"not_sent","batch_outcome":"partially_applied","applied_actions":1,"failed_step":2,"retry_safe":false,"retry_after_ms":30}"#;
+        let (url, task, requests) = mock_daemon_script(&[("409 Conflict", Some(partial), Duration::ZERO)]);
+        let response = DaemonClient::new(url, None)
+            .actions_outcome(&serde_json::json!({"steps":[]}))
+            .await
+            .unwrap();
+        task.join().unwrap();
+        assert_eq!(requests.try_iter().count(), 1);
+        assert_eq!(response.body(), partial);
+    }
+
     type ScriptedResponse<'a> = (&'a str, Option<&'a str>, Duration);
 
     /// A scripted daemon that always terminates.

@@ -95,6 +95,11 @@ struct IPhoneUseRemoteApp: App {
                 }
                 // The landing page a scanned QR opens hands off here.
                 .onOpenURL { app.handle(url: $0) }
+                .task {
+                    // Signed in: keep this phone in the account's device list.
+                    await AccountModel.shared.registerThisDevice()
+                    await AccountModel.shared.refreshDevices()
+                }
                 .appOnChange(of: scenePhase) { _, phase in
                     switch phase {
                     case .active: app.becameActive()
@@ -262,9 +267,13 @@ struct ConnectView: View {
                     .listRowBackground(Color.clear)
                     .disabled(app.adding)
                 } footer: {
-                    Text("每台手机在 Mac 上各有一个 iphone-use 页面（不同端口），各扫一次它自己的二维码。")
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("每台手机在 Mac 上各有一个 iphone-use 页面（不同端口），各扫一次它自己的二维码。")
+                        Text("两台手机都只装 Phone Use Remote 时，可以在「设置 › 屏幕共享」里共享屏幕并发指引，但不能替对方操作其他 App。这里连接的是已设置好的 iphone-use 控制服务。")
+                    }
                 }
             }
+            AccountMacsSection(app: app, onConnected: onDone)
             Section {
                 TextField("192.168.1.11:44321", text: $address)
                     .keyboardType(.URL)

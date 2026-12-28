@@ -140,6 +140,12 @@ with tempfile.TemporaryDirectory() as home:
         report("--force never overrides execution safety", rc == 0 and "notification-only" in err and not log.exists(), err)
     finally: srv.close()
 
+# The upstream family-wide opt-out also stops notification checks; force still
+# cannot authorize installation or a runner prebuild.
+for flags, decision in [((), "skip: USE_NO_AUTOUPDATE is set"), (("--force",), "notification-only")]:
+    case(f"USE_NO_AUTOUPDATE with {flags or 'scheduled run'}", base, "v0.6.0", *flags,
+         expect_install=False, expect_decision=decision, extra_env={"USE_NO_AUTOUPDATE": "1"})
+
 # A curl wrapper records argv only, while forwarding stdin to the real curl.
 # Synthetic bearer values containing curl-config metacharacters must survive
 # quoting yet never appear in argv. No user's credentials are read.
@@ -177,6 +183,6 @@ for stuck in [False, True]:
                and marker.stat().st_mode & 0o777 == 0o600, p.stderr)
 
 text=SCRIPT.read_text()
-report("no remote executable / main fallback remains", all(x not in text for x in ["bash -c", "| sh", "/main/install.sh", "refresh_self()", "resign_app()", "run_installer()"]), "unsafe updater code survived")
+report("no remote executable / main fallback remains", all(x not in text for x in ["bash -c", "| sh", "/main/install.sh", "refresh_self()", "resign_app()", "run_installer()", "prebuild_runner()", "nohup"]), "unsafe updater code survived")
 print("FAILED" if failures else "OK", f"({total-failures}/{total})")
 sys.exit(1 if failures else 0)

@@ -121,8 +121,13 @@ pub fn app_state(inputs: StateInputs<'_>) -> Result<Arc<AppState>> {
         private_until: Arc::new(Mutex::new(None)),
         owner: Arc::new(Mutex::new(None)),
         owner_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        last_human_input: Arc::new(Mutex::new(None)),
+        human_active_window: crate::http::human_active_window_from_env(),
+        human_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        snapshot_generations: Arc::new(Mutex::new(std::collections::HashMap::new())),
         owner_lease_secs: inputs.cfg.owner_lease_secs,
         runner_bootstrap: crate::http::write_and_bootstrap_runner_agent,
+        account: Arc::new(crate::account::Account::new(crate::instance::current().state_dir.clone())),
     }))
 }
 
@@ -283,6 +288,27 @@ pub fn serve_embedded(options: EmbeddedOptions) -> Result<()> {
             cfg.host,
             cfg.port
         );
+        crate::keep_awake::spawn(state.clone());
+        crate::lock_readiness::spawn(state.clone());
+        // A manually paired Runner has no public relay URL or account
+        // fallback. Never pass its protected enrollment to load_identity.
+        if let (EmbeddedHost::Runner, Some(file)) =
+            (options.host_kind, std::env::var_os("IPHONE_USE_PAIRED_INVENTORY"))
+        {
+            let id = std::env::var("IPHONE_USE_PAIRED_ID").context("missing pairing id")?;
+            let origin = relay_url(None).context("missing pairing origin")?;
+            let token = cfg.agent_token.clone().context("missing local agent token")?;
+            anyhow::ensure!(cfg.host == "127.0.0.1" && origin.starts_with("https://")
+                && cfg.password.is_some(), "invalid paired Runner configuration");
+            if crate::account::relay_env() != crate::account::RelayEnv::Off {
+                crate::relay_client::connect_back::use_daemon_hold(state.hold_until.clone());
+                crate::relay_client::spawn_paired(origin, file.into(), id, cfg.port, token);
+            }
+            spawn_registry_refresh_in_process();
+            return axum::serve(listener, http::router(state)).await.context("axum serve");
+        }
+        // Paired launches return above, before loading any scheduled jobs
+        // (including ones written by a previous draft or revoked pairing).
         crate::schedules::start(
             "127.0.0.1",
             cfg.port,
@@ -290,14 +316,15 @@ pub fn serve_embedded(options: EmbeddedOptions) -> Result<()> {
             &instance.state_dir,
             true,
         );
-        crate::keep_awake::spawn(state.clone());
-        crate::lock_readiness::spawn(state.clone());
+        // The validated startup profile is the only relay authority; an
+        // account sign-in never silently authorizes a different public route.
         let relay_url = {
             let relay = cfg.relay_url.clone();
             move || relay.clone()
         };
         crate::relay_client::spawn(relay_url.clone(), instance.state_dir.clone(), cfg.port,
             core::auth::sign(&state.secret, "relay-ingress-v1"), state.public_url.clone());
+        crate::account::spawn(state.clone(), crate::account::Describe::phone(), relay_url.clone());
         if let Some(documents) = documents {
             let pairing = state.pairing.clone();
             let port = cfg.port;

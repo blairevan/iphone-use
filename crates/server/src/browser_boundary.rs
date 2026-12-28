@@ -257,7 +257,7 @@ async fn boundary(state: Arc<AppState>, mut request: Request, next: Next) -> Res
 
 /// Revocation also closes already-open video/event bodies, not just the next
 /// HTTP request. No credential string is captured in the response stream.
-fn fence_response(response: Response, state: Arc<AppState>, identity: String) -> Response {
+pub(crate) fn fence_response(response: Response, state: Arc<AppState>, identity: String) -> Response {
     use futures_util::StreamExt;
     let changes = state
         .credentials

@@ -163,3 +163,13 @@ The network-aware implementation was validated on 2026-11-16:
 Home/office switching is covered by deterministic unit fixtures; a physical trip
 between both Wi-Fi sites was not performed. On-device operations for acceptance
 remain limited to readiness and service health, with no business-page action.
+
+## v0.39.1 integration boundaries
+
+The existing modern paired Wi-Fi recovery and USB preference remain. Local conservative session-end handling takes precedence over the upstream legacy iOS 15/16 path-switch optimization: a Runner end, revocation, invalidation or crash parks the phone rather than rebuilding it merely because another path is visible. A recorded Wi-Fi installation reported missing does not trigger a new automatic reinstall attempt; explicit setup is required. This source upgrade does not repeat the historical hardware acceptance recorded above.
+
+## 修订记录
+
+| 修订时间 | 修订摘要 |
+| --- | --- |
+| 2026-12-28 16:49:33 +08:00 | 记录 v0.39.1 合并后的本地安全与行为边界，区分历史实机记录和本轮隔离验收。 |

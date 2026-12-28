@@ -19,6 +19,8 @@
 #   • Aqua (WindowServer) session must be active.
 #   • macOS 14 Sonoma or later.
 #
+# Parse the whole piped script before bootstrap can exit and give curl a broken pipe.
+{
 set -eu
 
 # Configuration paths are derived immediately below, so reject an unset HOME
@@ -62,6 +64,9 @@ _inline_sign() {
     codesign --force --sign - "$app/Contents/MacOS/iphone-use-mcp"
     if [ -f "$app/Contents/MacOS/iphone-use-legacy-launch" ]; then
         codesign --force --sign - "$app/Contents/MacOS/iphone-use-legacy-launch"
+    fi
+    if [ -f "$app/Contents/MacOS/iphone-use-tailnet" ]; then
+        codesign --force --sign - "$app/Contents/MacOS/iphone-use-tailnet"
     fi
     codesign --force --sign - "$app/Contents/MacOS/iphone-use"
     codesign --force --sign - "$app"
@@ -1584,6 +1589,21 @@ EOF
     if find "$destination/$APP_NAME" -type l -print -quit | grep -q .; then
         die "Release $ref extracted an app bundle containing an unexpected symlink."
     fi
+}
+
+# Check archive integrity only; this never authorizes a network installation.
+verify_release_digest() {
+    local archive="$1" checksum="$2" ref="$3"
+    local expected result actual
+    expected="$(awk '
+        NR != 1 || length($1) != 64 || $1 ~ /[^0-9a-fA-F]/ {exit 1}
+        {print tolower($1)}
+        END {if (NR != 1) exit 1}
+    ' "$checksum")" || die "Release $ref has an invalid SHA-256 checksum for ${archive##*/}."
+    # Called in a conditional for optional runner sources, so handle errors explicitly.
+    result="$(shasum -a 256 "$archive")" || die "SHA-256 verification failed for ${archive##*/} in release $ref."
+    actual="${result%% *}"
+    [ "$actual" = "$expected" ] || die "SHA-256 mismatch for ${archive##*/} in release $ref (expected $expected, got $actual)."
 }
 
 download_verified_release_app() {
@@ -3654,7 +3674,8 @@ for ENV_KEY in \
     IPHONE_USE_SESSION_TTL \
     IPHONE_USE_STATE_DIR \
     IPHONE_USE_TOKEN \
-    IPHONE_USE_URL
+    IPHONE_USE_URL \
+    USE_NO_AUTOUPDATE
 do
     append_plist_env "$ENV_KEY" "$(env_or_existing "$ENV_KEY")"
 done
@@ -4151,3 +4172,4 @@ fi
 if [ -n "${IPHONE_USE_SETUP_SIMULATOR:-}" ]; then
     simulator_setup "$DEST/$BINARY_INSIDE_APP" "$DEST/$MCP_BINARY_INSIDE_APP" || exit 1
 fi
+}

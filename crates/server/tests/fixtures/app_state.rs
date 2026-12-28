@@ -77,8 +77,26 @@ fn fixture_app_state(password: Option<&str>) -> Arc<AppState> {
         private_until: std::sync::Arc::new(std::sync::Mutex::new(None)),
         owner: std::sync::Arc::new(std::sync::Mutex::new(None)),
         owner_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        last_human_input: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        human_active_window: std::time::Duration::from_millis(srv::http::DEFAULT_HUMAN_ACTIVE_MS),
+        human_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        snapshot_generations: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         owner_lease_secs: 300,
         // Never launchd: a test that reconnects swaps in its own fake.
         runner_bootstrap: |_, _, _| false,
+        // Never signed in; a test that needs an account swaps in its own.
+        account: std::sync::Arc::new(srv::account::Account::disabled()),
     })
+}
+
+/// A target-scoped installed-app response for launch preflight tests. Unique
+/// targets keep the global inventory cache isolated across concurrent tests.
+#[allow(dead_code)]
+pub fn fixture_with_installed_apps(mut state: Arc<AppState>, bundles: &[&str]) -> Arc<AppState> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let target = format!("synthetic-installed-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    Arc::get_mut(&mut state).expect("fixture is not shared yet").device_udid = Some(target.clone());
+    srv::apps::cache_put(&target, &serde_json::json!({"apps":bundles.iter()
+        .map(|bundle| serde_json::json!({"bundle":bundle,"name":bundle})).collect::<Vec<_>>()}));
+    state
 }

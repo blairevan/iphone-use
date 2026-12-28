@@ -1,5 +1,67 @@
 # Phone Use Remote — iOS remote
 
+## Screen sharing between two phones (no Mac)
+
+Settings › 屏幕共享（两台手机）, or "没有 Mac？" on the welcome screen. Both phones only need this app
+(#452). One phone shows its screen to the other; the viewer sends guidance. The viewer cannot tap,
+swipe or type on the shared phone: iOS has no public API for input into other apps (see
+[the capability review](../../docs/research/2026-11-app-store-phone-to-phone.md)). For hands-on help
+the app explains FaceTime's own remote control (iOS 18+) and opens FaceTime.
+
+Flow:
+
+1. The sharer taps 生成邀请: a single-use QR code / `iphoneuse://view?r=<relay>&i=<id>&k=<secret>&n=<name>`
+   link, valid 15 minutes. The app opens the relay tunnel (`/t/<id>`) itself.
+2. The viewer scans it (or opens/pastes the link) and asks to watch, with its name.
+3. The sharer sees "「name」想查看你的屏幕" and approves or declines that exact request. A second
+   person holding the link cannot replace an unanswered request for two minutes.
+4. The sharer starts the system broadcast (our button opens `RPSystemBroadcastPickerView` with the
+   extension preselected). The broadcast upload extension `ScreenShareBroadcast` takes the tunnel over
+   and streams H.264 (long side 1440 px, ≤15 fps, ~1 Mbit/s; the last frame repeats every 2 s while the
+   screen is still).
+5. Either side ends it: the status-bar pill, Control Center or 结束共享 on the sharer (the app signals
+   the extension with a Darwin notification), or 结束 on the viewer. The viewer then clears the picture
+   and forgets the invite's viewer id. An invite is used once.
+
+Tapping the picture marks the spot with a ring on the viewer’s screen. The sharer’s share page lists
+text messages and point coordinates measured from the top-left of the upright picture.
+Notifications posted from the broadcast extension are not shown by iOS (checked on iOS 27, also with
+Settings › 通知 › 屏幕共享 › 允许通知 on), so the app does not rely on them.
+
+Protocol and security (`ScreenShareShared/`): the sharing phone speaks the relay's existing tunnel
+protocol (`RelayTunnel.swift`, same frames as the on-phone daemon), so any iphone-use relay works
+unchanged. Every viewer request is signed (HMAC over method, path, viewer id, time and a nonce; replays
+refused), and every body and video frame is sealed with AES-GCM using keys derived (HKDF) from the
+32-byte secret in the invite, which never passes through the relay. The relay sees sizes and timing
+only. App and extension share the record through the Keychain group, not an App Group, so a free
+Apple ID can still sign the app.
+
+`ScreenShareTests` covers invite parsing, signing, sealing, stream framing, consent, frame drops and
+upright point coordinates. `ShareEncoderTests` exercises rotation and keyframe replay. For device QA,
+build Debug and launch the sharer with `-shareHost YES`. Read the invite from
+`Documents/share-invite.txt` and run `ScreenShareViewerUITests` with `TEST_RUNNER_SHARE_INVITE=<link>`.
+Set `TEST_RUNNER_SHARE_LANDSCAPE=1` to wait for a landscape picture before pointing, or
+`TEST_RUNNER_SHARE_STAY=1` to let the sharer end it. Debug
+`-shareView <link>` opens the viewer directly. Verified 2026-12-01 with an iPhone 13 (iOS 27.0)
+sharing and the iPhone 17 simulator viewing through the default relay: approval, live picture across
+apps, text and point guidance, viewer leave, sharer stop from the app and from the system sheet.
+An offline four-quadrant test app on the iPhone 13 appeared upright in both landscape directions and
+in portrait. Tapping the centre of the top-right quadrant sent `75%, 25%` to the sharer. A two-phone
+run with App Store builds is still to do (it needs a store release).
+
+The rest of this README covers controlling a phone through iphone-use, which still needs a computer
+for initial setup.
+
+## Accounts (optional)
+
+Settings › Account signs in through the relay's identity provider (`GET <relay>/.well-known/iphone-use`,
+then authorization code + PKCE in `ASWebAuthenticationSession`, redirect `iphoneuse://oauth/callback`).
+Signed in, the app lists the account's devices from the relay: phones offering their screen (viewed
+without a QR code; the key is agreed by ECDH between the two phones and both still show the check
+code) and Macs that ran `iphone-use login --account` (connected with the account's access token instead of a
+pairing code). Tokens stay in this app's Keychain; the broadcast extension never sees them. Settings ›
+Account › Server takes a self-hosted relay. Design: [docs/design/accounts.md](../../docs/design/accounts.md).
+
 ## Single-app integration (device acceptance in progress)
 
 The formal product installs one `com.leeguoo.iphone-use.remote` application. Its
@@ -31,8 +93,10 @@ python3 apps/ios/Tools/build_single_app.py --remote-only --team <TEAMID> \
 ```
 
 `project.remote.yml` is the remote app (no network extension, so a free team can
-sign it); `project.yml` includes it and adds the local-control tunnel. Every
-bundle identifier derives from the `IPU_APP_BUNDLE_ID` build setting.
+sign it); `project.yml` includes it and adds the local-control tunnel. The developer build uses `$(IPU_APP_BUNDLE_ID).activity` for its Live Activity widget. For an
+App Store archive, generate `project.remote.yml` and pass
+`IPU_ACTIVITY_BUNDLE_ID=com.leeguoo.iphone-use.remote.liveactivity` to `xcodebuild`.
+The full developer project enables `IPU_SELF_HOSTED_CONTROL` to include its local test host.
 
 The assembler rejects a missing network extension, conflicting frameworks and
 any nested `.app`. It keeps the main app identifier/data and seals the final app
@@ -114,10 +178,15 @@ passcode) — and its edit form lists the passcode state, the Auto-Lock setting 
 advice (`lock_readiness` in `/agent/status`; set Auto-Lock to Never on automation phones).
 
 Sync (同步): pick a lead and followers; every gesture on the lead, Home and typed text go to all of
-them at once with the same normalized coordinates, each through its own daemon and owner lease
+them at once with the same normalized coordinates, each through its own daemon
 (`X-Phone-Owner: ios-remote`). Each tile shows its result (delivered / not sent / in use / unknown /
-failed). Nothing is replayed: `outcome_unknown` may have landed; a phone held by another owner
-(409 `phone_owned`, or `owner` on its status) is skipped.
+failed). Nothing is replayed: `outcome_unknown` may have landed; a phone refused with 409
+`phone_owned` (only during another session's private hold) is skipped.
+
+Agents and the viewer (#522): a gesture from the viewer takes no owner lease and an agent's lease
+never blocks it. The daemon makes the agent wait a few seconds after each gesture (`human_active`)
+and re-read the screen. While an agent holds the lease the viewer shows a small "Agent 正在操作"
+banner.
 
 Agent (`Sources/Agent*.swift`, contract in `docs/agent-task.md`): type a goal and a daemon carries
 it out — 本机 (this iPhone's own daemon at `http://127.0.0.1:8787`, paired with the usual
@@ -215,15 +284,11 @@ listed free models on the same service. Kilo discovery only selects models tagge
 enabled providers are tried in the configured order.
 
 Model settings include a searchable list fetched from the service and a connection check that
-requests a real tool call using synthetic data, without phone screenshots. OpenCode Zen is
-preconfigured with `https://opencode.ai/zen/v1`, the public credential `public`, and `big-pickle`,
-followed by Kilo's automatic free-model fallback. Public Zen requests use the client headers,
-session identifiers, placeholder tools and streaming format used by the Magpie Zen free plugin.
-Placeholder tools cannot execute: browser tasks accept only `browser_action`, and phone tasks
-accept text decisions. Truncated streams and stream errors fail before any action runs.
-A successful model listing alone does not establish task availability. The Zen picker shows
-free Chat Completions models; SystemOne and Responses models are excluded. Existing custom
-providers, provider order and explicitly disabled entries are preserved.
+requests a real tool call using synthetic data, without phone screenshots. Kilo Gateway's
+free models are preconfigured and need no key. A successful model listing alone does not
+establish task availability. OpenCode Zen is no longer a preset: its free models are only for
+OpenCode itself. A saved Zen entry that was on becomes the Kilo entry in the same position.
+Custom providers, their order and entries turned off are preserved.
 
 Take Over pauses execution and lets you use the page; Continue reads the page again. Stop
 cancels the pending model request and rejects late answers. Backgrounding the app pauses
@@ -363,3 +428,9 @@ the development language, so a phone set to any language other than Chinese gets
 English table; without it iOS would fall back to English on a Chinese phone. Text the daemon
 sends in both languages (`next_step`, lock-screen hints) follows the app's language
 (`AppLanguage`).
+
+## 修订记录
+
+| 修订时间 | 修订摘要 |
+| --- | --- |
+| 2026-12-28 16:46:41 +0800 | 合入 v0.39.1 正式版文档；保留本地安全加固、无线重连及安装迁移约束，实际验收见本轮升级记录。 |

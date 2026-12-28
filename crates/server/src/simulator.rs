@@ -84,17 +84,37 @@ impl SimDevice {
 }
 
 /// `com.apple.CoreSimulator.SimRuntime.iOS-18-2` → (`iOS`, `18.2`).
+///
+/// A device-specific runtime, which Xcode installs for a device the general
+/// runtime does not support yet, carries the model after the version:
+/// `…SimRuntime.iOS-27-2-iPhone19-4` (the iPhone Duo, `iPhone19,4`) →
+/// (`iOS`, `27.2`).
 pub fn parse_runtime_key(key: &str) -> Option<(String, String)> {
     let tail = key.rsplit('.').next()?;
-    let (platform, version) = tail.split_once('-')?;
-    if platform.is_empty()
-        || !platform.chars().all(|c| c.is_ascii_alphanumeric())
-        || version.is_empty()
-        || !version.split('-').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
-    {
+    let (platform, rest) = tail.split_once('-')?;
+    if platform.is_empty() || !platform.chars().all(|c| c.is_ascii_alphanumeric()) {
         return None;
     }
-    Some((platform.to_string(), version.replace('-', ".")))
+    let digits = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
+    let parts: Vec<&str> = rest.split('-').collect();
+    let version_len = parts.iter().take_while(|part| digits(part)).count();
+    let suffix = &parts[version_len..];
+    let model_suffix = match suffix {
+        [] => true,
+        // `iPhone19-4`: letters and the model's major number, then its minor.
+        [model, minor] => {
+            let letters = model.trim_end_matches(|c: char| c.is_ascii_digit());
+            !letters.is_empty()
+                && letters.len() < model.len()
+                && letters.chars().all(|c| c.is_ascii_alphabetic())
+                && digits(minor)
+        }
+        _ => false,
+    };
+    if version_len == 0 || !model_suffix {
+        return None;
+    }
+    Some((platform.to_string(), parts[..version_len].join(".")))
 }
 
 /// `com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro` → `iPhone 16 Pro`.
@@ -923,6 +943,28 @@ pub fn runner_launch_argv(udid: &str, xctestrun: &Path) -> Vec<String> {
     ]
 }
 
+/// Apply the recording policy after resolving the product (including a caller-supplied
+/// or cached recipe), before spawning the long-lived simulator test.
+fn prepare_runner_launch(
+    udid: &str,
+    xctestrun: &Path,
+    xcodebuild: &Path,
+    diagnostics: bool,
+) -> Result<Vec<String>, String> {
+    use crate::setup::runner;
+
+    let mut args = runner_launch_argv(udid, xctestrun);
+    if diagnostics {
+        runner::set_test_recording(xctestrun, &runner::XCODE_TEST_RECORDING)?;
+    } else {
+        runner::disable_test_recording(xctestrun)?;
+        if runner::xcodebuild_has_no_diagnostics(xcodebuild) {
+            args.extend(runner::NO_TEST_DIAGNOSTICS.map(String::from));
+        }
+    }
+    Ok(args)
+}
+
 /// The runner's test environment: xcodebuild hands `TEST_RUNNER_<NAME>` to
 /// the runner as `<NAME>` (`IPU_RUNNER_PORT`, `IPU_RUNNER_MJPEG_PORT`).
 pub fn runner_port_env(port: u16, mjpeg_port: u16) -> [(&'static str, String); 2] {
@@ -1331,7 +1373,7 @@ fn start(query: &str, port: Option<u16>, xctestrun: Option<PathBuf>, instance: O
     println!("Runner product: {}", xctestrun.display());
 
     let xcodebuild = xcodebuild_path();
-    let args = runner_launch_argv(&udid, &xctestrun);
+    let args = prepare_runner_launch(&udid, &xctestrun, &xcodebuild, crate::setup::runner::test_diagnostics_wanted())?;
     let command = format!("{} {}", xcodebuild.display(), args.join(" "));
     if command.contains(['|', '\n']) {
         return Err("the runner path holds a character the pid record cannot store".into());
@@ -1857,7 +1899,29 @@ pub mod tests {
             parse("com.apple.CoreSimulator.SimRuntime.iOS-26-0-1"),
             Some(("iOS".into(), "26.0.1".into()))
         );
-        for bad in ["", "iOS", "com.apple.CoreSimulator.SimRuntime.iOS-", "x.iOS-18-beta", "x.-18"] {
+        // A device-specific runtime (iPhone Duo, issue #447) keeps its version.
+        assert_eq!(
+            parse("com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4"),
+            Some(("iOS".into(), "27.2".into()))
+        );
+        assert_eq!(
+            parse("com.apple.CoreSimulator.SimRuntime.iOS-26-0-1-iPad17-2"),
+            Some(("iOS".into(), "26.0.1".into()))
+        );
+        for bad in [
+            "",
+            "iOS",
+            "com.apple.CoreSimulator.SimRuntime.iOS-",
+            "x.iOS-18-beta",
+            "x.-18",
+            "x.iOS-iPhone19-4",
+            "x.iOS-27-2-iPhone19",
+            "x.iOS-27-2-iPhone-4",
+            "x.iOS-27-2-19-iPhone",
+            "x.iOS-27-2-iPhone19-4-1",
+            "x.iOS-27-2-iPhone19-x",
+            "x.iOS-27-2-beta2-1x",
+        ] {
             assert_eq!(parse(bad), None, "{bad}");
         }
     }
@@ -1887,6 +1951,62 @@ pub mod tests {
         assert_eq!(first.to_status_json()["runtime"], "iOS 18.2");
         assert!(parse_devices("{}").is_err());
         assert!(parse_devices("not json").is_err());
+    }
+
+    #[test]
+    fn device_specific_runtimes_are_listed_and_found() {
+        // Xcode 27.2 with the iPhone Duo runtime next to the general one.
+        let json = r#"{
+  "devices" : {
+    "com.apple.CoreSimulator.SimRuntime.iOS-26-0" : [
+      { "udid" : "33333333-2222-4333-8444-555555555555", "isAvailable" : true,
+        "deviceTypeIdentifier" : "com.apple.CoreSimulator.SimDeviceType.iPhone-17",
+        "state" : "Shutdown", "name" : "iPhone 17" }
+    ],
+    "com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4" : [
+      { "udid" : "74171023-2FC4-4120-B4FA-B7F68B7F7484", "isAvailable" : true,
+        "deviceTypeIdentifier" : "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo",
+        "state" : "Shutdown", "name" : "iPhone Duo" }
+    ],
+    "com.apple.CoreSimulator.SimRuntime.iOS-27-2" : [
+      { "udid" : "FCBABC3E-B219-43F5-ACD6-4CDBD39DDD2D", "isAvailable" : true,
+        "deviceTypeIdentifier" : "com.apple.CoreSimulator.SimDeviceType.iPhone-17",
+        "state" : "Booted", "name" : "iPhone 17" }
+    ]
+  }
+}"#;
+        let devices = parse_devices(json).unwrap();
+        let rows: Vec<(&str, &str, &str)> = devices
+            .iter()
+            .map(|d| (d.name.as_str(), d.runtime.as_str(), d.runtime_id.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "iPhone 17",
+                    "iOS 27.2",
+                    "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+                ),
+                (
+                    "iPhone Duo",
+                    "iOS 27.2",
+                    "com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4"
+                ),
+                (
+                    "iPhone 17",
+                    "iOS 26.0",
+                    "com.apple.CoreSimulator.SimRuntime.iOS-26-0"
+                ),
+            ]
+        );
+        let duo = find(&devices, "iphone duo").unwrap();
+        assert_eq!(duo.udid, "74171023-2FC4-4120-B4FA-B7F68B7F7484");
+        assert_eq!(duo.model.as_deref(), Some("iPhone Duo"));
+        let by_udid = find(&devices, "74171023-2fc4-4120-b4fa-b7f68b7f7484").unwrap();
+        assert_eq!(by_udid.name, "iPhone Duo");
+        // Two named iPhone 17: the booted one on the newest runtime wins.
+        assert_eq!(find(&devices, "iPhone 17").unwrap().os, "27.2");
     }
 
     #[test]
@@ -2212,6 +2332,47 @@ pub mod tests {
         assert!(!record.matches_daemon(501, (Some(501), lstart, "/bin/zsh")), "another program");
         let other = PidRecord { command: "/usr/bin/xcodebuild test".into(), ..record.clone() };
         assert!(!other.matches_daemon(501, (Some(501), lstart, &other.command)), "not a serve command");
+    }
+
+    #[test]
+    fn simulator_launch_sets_recording_policy_before_start() {
+        use crate::setup::runner::{NO_TEST_DIAGNOSTICS, NO_TEST_RECORDING, XCODE_TEST_RECORDING};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let recipe = dir.path().join("runner.xctestrun");
+        std::fs::write(&recipe, r#"<plist version="1.0"><dict><key>Runner</key><dict>
+            <key>TestBundlePath</key><string>__TESTROOT__/Runner.xctest</string>
+            <key>PreferredScreenCaptureFormat</key><string>screenRecording</string>
+            </dict></dict></plist>"#).unwrap();
+        let check_recipe = |expected: [(&str, &str); 3]| {
+            let plist = plist::Value::from_file(&recipe).unwrap();
+            let target = plist.as_dictionary().unwrap()["Runner"].as_dictionary().unwrap();
+            for (key, value) in expected {
+                assert_eq!(target[key].as_string(), Some(value));
+            }
+        };
+        let xcodebuild = dir.path().join("xcodebuild");
+        std::fs::write(&xcodebuild, "#!/bin/sh\n[ \"$1\" = -help ] && echo '-collect-test-diagnostics' >&2\n").unwrap();
+        std::fs::set_permissions(&xcodebuild, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let base = runner_launch_argv(UDID, &recipe);
+        let mut quiet = base.clone();
+        quiet.extend(NO_TEST_DIAGNOSTICS.map(String::from));
+        assert_eq!(prepare_runner_launch(UDID, &recipe, &xcodebuild, false).unwrap(), quiet);
+        check_recipe(NO_TEST_RECORDING);
+
+        // Reusing the same build with an explicit opt-in restores all recording keys.
+        assert_eq!(prepare_runner_launch(UDID, &recipe, &xcodebuild, true).unwrap(), base);
+        check_recipe(XCODE_TEST_RECORDING);
+
+        // A toolchain without the flag still gets recording disabled in the recipe.
+        assert_eq!(prepare_runner_launch(UDID, &recipe, Path::new("/usr/bin/false"), false).unwrap(), base);
+        check_recipe(NO_TEST_RECORDING);
+
+        // An unknown recipe layout must not fall through to a recording launch.
+        std::fs::write(&recipe, r#"<plist version="1.0"><dict/></plist>"#).unwrap();
+        assert!(prepare_runner_launch(UDID, &recipe, &xcodebuild, false).is_err());
     }
 
     #[test]

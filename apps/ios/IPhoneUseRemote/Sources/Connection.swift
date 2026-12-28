@@ -62,6 +62,8 @@ enum ConnectProblem: Equatable, Sendable {
     case notIphoneUse
     /// The daemon predates scan-to-connect.
     case daemonTooOld
+    /// The Mac is not signed in to the same account.
+    case accountRejected
     /// The daemon answered with an error status.
     case server(Int)
     case unreachable(Reach)
@@ -78,6 +80,7 @@ enum ConnectProblem: Equatable, Sendable {
             case .lockedOut: self = .lockedOut
             case .notIphoneUse: self = .notIphoneUse
             case .daemonTooOld: self = .daemonTooOld
+            case .accountRejected: self = .accountRejected
             case let .http(code, _):
                 self = code == 404 || (200..<400).contains(code) ? .notIphoneUse : .server(code)
             case .localNetworkDenied: self = .unreachable(.localNetworkDenied)
@@ -144,6 +147,7 @@ enum ConnectProblem: Equatable, Sendable {
         case .pairingRevoked, .sessionExpired: return String(localized: "需要重新登录")
         case .notIphoneUse: return String(localized: "这个地址不是 iphone-use")
         case .daemonTooOld: return String(localized: "Mac 端版本太旧")
+        case .accountRejected: return String(localized: "这台 Mac 不认这个账号")
         case .server: return String(localized: "Mac 上的服务出错了")
         case .unreachable(.localNetworkDenied): return String(localized: "没有本地网络权限")
         case .unreachable(.offline): return String(localized: "这台设备没有联网")
@@ -171,6 +175,8 @@ enum ConnectProblem: Equatable, Sendable {
             return String(localized: "这个地址有服务在应答，但不是 iphone-use。检查一下端口（默认 44321）。")
         case .daemonTooOld:
             return String(localized: "Mac 上的 iphone-use 不支持扫码连接，请先升级；也可以用控制密码连接。")
+        case .accountRejected:
+            return String(localized: "Mac 上的 iphone-use 没有登录同一个账号，或者登录已失效。在 Mac 上运行 iphone-use login --account 后再试，也可以扫码连接。")
         case let .server(code):
             return String(localized: "服务返回了错误（\(code)），稍后会自动重试。")
         case .unreachable(.timedOut):
@@ -435,14 +441,6 @@ struct ConnectionPresentation: Equatable {
                          symbol: "hourglass", tone: .busy, placement: .cover, progress: true)
         }
 
-        if s.ownedByOther {
-            let who = s.owner ?? "?"
-            let wait = appDurationText(seconds: max(1, s.ownerLeaseRemainingSecs))
-            return .init(title: String(localized: "正被「\(who)」使用"),
-                         detail: String(localized: "另一个会话（AI 助手、网页或定时任务）正在操作这台手机。可以看画面；它停手后最多 \(wait) 就能操作。"),
-                         short: String(localized: "被「\(who)」占用"), symbol: "person.badge.key", tone: .attention,
-                         placement: .banner)
-        }
         if s.humanHandoff {
             return .init(title: String(localized: "手机已交还"),
                          detail: String(localized: "手机在持有人手里，远程控制已停止。需要远程操作时点「连接手机」。"),
@@ -529,6 +527,16 @@ struct ConnectionPresentation: Equatable {
                          detail: String(localized: "仍可操作，画面恢复后会自动更新。"),
                          short: String(localized: "画面卡顿"), symbol: "pause.rectangle", tone: .busy,
                          placement: .banner, elapsed: quiet, primary: .reloadVideo, stale: true)
+        }
+        if s.agentOperating {
+            // Informational, so last (#522): every lifecycle, video and stall
+            // state above wins. A gesture from here still goes through and
+            // makes the agent pause.
+            let who = s.owner ?? "?"
+            return .init(title: String(localized: "Agent「\(who)」正在操作"),
+                         detail: String(localized: "「\(who)」正在操作这台手机。你的手势照常执行，agent 会先停几秒。"),
+                         short: String(localized: "Agent 正在操作"), symbol: "cpu", tone: .busy,
+                         placement: .banner)
         }
         return .init(title: String(localized: "可操作"), short: String(localized: "可操作"),
                      symbol: "checkmark.circle", tone: .ok, placement: .none)

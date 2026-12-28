@@ -22,6 +22,8 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use iphone_use_mcp::{client, compat, contrib, flow, http, jev, registry, schedule, server, suite};
 
+const JEV_MODEL_ENV: &str = "Model environment:\n  TYPESAFE_API_KEY     Jev provider/gateway key (or ~/.config/typesafe/key)\n  TYPESAFE_BASE_URL    Versioned Jev-compatible base, default https://api.typesafe.ai/v1\n                      Include /v1 or your gateway prefix; /systemone is appended.\n                      Whitespace/trailing slashes are trimmed; empty uses the default.\n  TYPESAFE_MODEL       Jev model name, default jev-latest\n  TEXT_MODEL_API_KEY   Separate text-generation key (or ~/.config/openrouter/key)\n  TEXT_MODEL_BASE_URL  Separate text-generation base\n  TEXT_MODEL           Text-generation model name";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "iphone-use-mcp",
@@ -94,6 +96,7 @@ enum Command {
     /// Fast phone agent: TypeSafe's Jev picks each step from the screen's
     /// element table (needs TYPESAFE_API_KEY or ~/.config/typesafe/key; text
     /// fields also TEXT_MODEL_API_KEY or ~/.config/openrouter/key).
+    #[command(after_help = JEV_MODEL_ENV)]
     Jev {
         #[command(subcommand)]
         command: JevCommand,
@@ -124,9 +127,20 @@ enum ScheduleCommand {
         /// POST a JSON event here when a run fails or is missed.
         #[arg(long)]
         webhook: Option<String>,
-        /// Minutes after the scheduled time a run may still start (default 60).
+        /// Minutes after the planned start a run may still start (default 60).
         #[arg(long)]
         window_mins: Option<u32>,
+        /// Start each run at a random time up to this many minutes after the
+        /// cron minute (0-60, shorter than the gap between runs; default 0).
+        #[arg(long)]
+        jitter_mins: Option<u32>,
+    },
+    /// Change a schedule: its random start delay (--jitter-mins).
+    Update {
+        id: String,
+        /// Random start delay in minutes, 0-60 (0 starts on the cron minute).
+        #[arg(long)]
+        jitter_mins: u32,
     },
     /// List schedules with their next and last run.
     List {
@@ -152,6 +166,7 @@ enum ScheduleCommand {
 #[derive(Debug, Subcommand)]
 enum JevCommand {
     /// Pursue one goal on the phone until DONE, BLOCKED or --max-steps.
+    #[command(after_help = JEV_MODEL_ENV)]
     Run {
         /// What to achieve, in plain language.
         #[arg(long)]
@@ -364,13 +379,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     if let Some(Command::Schedule { command }) = cli.command {
         let daemon = client::DaemonClient::from_env();
         return match command {
-            ScheduleCommand::Add { cron, flow, test, inputs, confirm, name, webhook, window_mins } => {
+            ScheduleCommand::Add { cron, flow, test, inputs, confirm, name, webhook, window_mins, jitter_mins } => {
                 schedule::add(
                     &daemon,
-                    schedule::AddOptions { cron, flow, test, inputs, confirm, name, webhook, window_mins },
+                    schedule::AddOptions { cron, flow, test, inputs, confirm, name, webhook, window_mins, jitter_mins },
                 )
                 .await
             }
+            ScheduleCommand::Update { id, jitter_mins } => schedule::set_jitter(&daemon, &id, jitter_mins).await,
             ScheduleCommand::List { json } => schedule::list(&daemon, json).await,
             ScheduleCommand::Runs { id, json } => schedule::runs(&daemon, id.as_deref(), json).await,
             ScheduleCommand::Run { id } => schedule::run_now(&daemon, &id).await,
@@ -576,7 +592,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     // Discovery and idle conversations must not wake a phone or contact the
     // daemon. Startup pre-warming is an explicit opt-in; tool calls still
     // use the existing readiness/reconnect path.
-    if std::env::var("IPHONE_USE_MCP_PREWARM").is_ok_and(|v| v.trim() == "1") {
+    if !std::env::var("IPHONE_USE_OBSERVER").is_ok_and(|v| v.trim() == "1")
+        && std::env::var("IPHONE_USE_MCP_PREWARM").is_ok_and(|v| v.trim() == "1") {
         let daemon = daemon.clone();
         tokio::spawn(async move {
             match daemon.prewarm("session_start").await {

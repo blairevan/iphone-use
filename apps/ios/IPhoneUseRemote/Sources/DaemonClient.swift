@@ -46,6 +46,16 @@ struct PhoneStatus: Decodable, Equatable, Sendable {
         return owner != DaemonClient.ownerName
     }
 
+    /// An agent, not a person's viewer (this app, a `/phone` browser), holds
+    /// the lease. Gestures from here still go through (#522): the daemon makes
+    /// the agent wait a few seconds after each one, so this is only shown.
+    var agentOperating: Bool {
+        guard ownedByOther, let owner else { return false }
+        let browser = owner.hasPrefix("web-") && owner.count == 16
+            && owner.dropFirst(4).allSatisfy { $0.isHexDigit && !$0.isUppercase }
+        return !browser
+    }
+
     enum CodingKeys: String, CodingKey {
         case deviceState = "device_state"
         case drivable, released, reconnecting, releasing
@@ -163,6 +173,8 @@ enum DaemonError: LocalizedError {
     case notIphoneUse
     /// The daemon has no `/pair` (it predates scan-to-connect).
     case daemonTooOld
+    /// The Mac is not signed in to this account (or refused the token).
+    case accountRejected
     /// iOS blocked the request: Local Network access is off for this app.
     case localNetworkDenied
     /// An HTTP error; the body is kept for logs and never shown.
@@ -217,6 +229,12 @@ final class DaemonClient: @unchecked Sendable {
     var base: URL { routes.withLock { $0.active } }
     /// True while requests go straight to the Mac on the LAN.
     var onLAN: Bool { base != publicBase }
+    /// A Cloudflare quick tunnel holds a streamed response until it ends, so
+    /// `/agent/h264` and `/agent/mjpeg` never show a frame there; the session
+    /// polls stills instead.
+    var streamsBuffered: Bool {
+        base.host?.lowercased().hasSuffix(".trycloudflare.com") ?? false
+    }
     /// The daemon's LAN addresses (`lan_urls`), best first; empty from older daemons.
     var lanCandidates: [URL] { routes.withLock { $0.lan } }
     /// The key a LAN address must prove it holds (`lan_key`, from `/pair`)
@@ -316,6 +334,22 @@ final class DaemonClient: @unchecked Sendable {
               let token = json["device_token"] as? String else {
             throw DaemonError.notIphoneUse
         }
+        PairingRevocation.authorized(address: publicBase.absoluteString)
+        return token
+    }
+
+    /// Pair with the account instead of a scanned code: the daemon accepts
+    /// an access token of the account it is signed in to.
+    func pair(accountToken: String) async throws -> String {
+        guard !PairingRevocation.requiresAuthorization(address: publicBase.absoluteString, freshCredential: false) else {
+            throw DaemonError.pairingRevoked
+        }
+        let (data, response) = try await postPair(["account_token": accountToken])
+        try takeSessionCookie(from: response)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let token = json["device_token"] as? String else {
+            throw DaemonError.notIphoneUse
+        }
         return token
     }
 
@@ -330,12 +364,18 @@ final class DaemonClient: @unchecked Sendable {
     }
 
     private func postPair(_ body: [String: String]) async throws -> (Data, HTTPURLResponse) {
-        try await prepareAuthenticationRoute()
-        var request = URLRequest(url: base.appendingPathComponent( "pair"))
+        let byAccount = body["account_token"] != nil
+        if !byAccount { try await prepareAuthenticationRoute() }
+        let endpoint = byAccount ? publicBase : base
+        if byAccount {
+            guard endpoint.scheme?.lowercased() == "https", endpoint.host != nil,
+                  endpoint.user == nil, endpoint.password == nil else { throw DaemonError.notIphoneUse }
+        }
+        var request = URLRequest(url: endpoint.appendingPathComponent("pair"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await send(request)
+        let (data, response) = try await send(request, followRedirects: !byAccount, repeatable: !byAccount)
         switch response.statusCode {
         case 200:
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -358,6 +398,9 @@ final class DaemonClient: @unchecked Sendable {
             }
             if body["device_token"] != nil, error == "device_token_invalid" {
                 throw DaemonError.pairingRevoked
+            }
+            if body["account_token"] != nil, error == "account_not_signed_in" || error == "account_token_invalid" {
+                throw DaemonError.accountRejected
             }
             throw DaemonError.notIphoneUse
         case 429:
@@ -452,8 +495,10 @@ final class DaemonClient: @unchecked Sendable {
 
     /// The current screen as `/agent/screenshot` answers it, and whether that
     /// answer is the wireframe of a screen hidden from capture.
-    func screenshot() async throws -> (Data, redacted: Bool) {
-        let (data, response) = try await send(request("agent/screenshot"))
+    func screenshot(maxSide: Int? = nil) async throws -> (Data, redacted: Bool) {
+        let path = "agent/screenshot"
+        let query = maxSide.map { [URLQueryItem(name: "max_side", value: String($0))] }
+        let (data, response) = try await send(query.map { request(path, query: $0) } ?? request(path))
         if response.statusCode == 401 { throw DaemonError.sessionExpired }
         guard response.statusCode == 200 else {
             throw DaemonError.http(response.statusCode, String(decoding: data, as: UTF8.self))
@@ -686,11 +731,23 @@ private final class DaemonRedirectPolicy: NSObject, URLSessionTaskDelegate {
 
     init(follow: Bool) { self.follow = follow }
 
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest) async -> URLRequest? {
         guard follow, let from = response.url, let to = request.url,
               DaemonClient.permitsRedirect(from: from, to: to) else { return nil }
         return request
+    }
+}
+
+
+/// Keep account bearer credentials on their original endpoint.
+final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    /// Reject every redirect before URLSession can forward credentials.
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? {
+        nil
     }
 }

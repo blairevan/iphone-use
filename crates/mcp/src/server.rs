@@ -15,7 +15,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rmcp::{
     handler::server::wrapper::Parameters,
     model::{
-        CallToolResult, Content, Implementation, InitializeResult, ProtocolVersion,
+        CallToolResult, ContentBlock, Implementation, InitializeResult, ProtocolVersion,
         ServerCapabilities,
     },
     schemars, tool, tool_handler, tool_router, ServerHandler,
@@ -29,7 +29,24 @@ use crate::{client::DaemonClient, types::InputMsg};
 // Parameter types (one struct per tool that takes arguments)
 // ---------------------------------------------------------------------------
 
-/// Parameters for [`PhoneHandler::phone_metrics`].
+/// Explicit lease transfer.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ControlRequestParams {
+    /// request, yield, decline or cancel.
+    action: String,
+    /// Required for decisions. Copy from phone_status.control_request.
+    request_id: Option<String>,
+}
+
+fn observer() -> bool {
+    std::env::var("IPHONE_USE_OBSERVER").is_ok_and(|v| v.trim() == "1")
+}
+
+fn observer_read(name: &str) -> bool {
+    matches!(name, "phone_status" | "phone_elements" | "phone_screenshot" | "phone_screen" |
+        "phone_screen_frame" | "phone_capabilities" | "phone_instances" | "phone_ocr")
+}
+
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MetricsParams {
@@ -40,22 +57,45 @@ pub struct MetricsParams {
     pub limit: Option<usize>,
 }
 
+/// A guarded tap on one exact OCR line.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TapTextParams {
+    /// Exact visible text, case sensitive. No fuzzy or substring matches.
+    pub text: String,
+    #[serde(default)]
+    pub observe: Option<bool>,
+}
+
+fn ocr_tap_point(value: &serde_json::Value, text: &str) -> Option<(f64, f64, u64, u64)> {
+    if value["ok"] != true || value["truncated"] != false || value["source"] != "vision"
+        || value["coordinates"] != "normalized_top_left" || text.trim().is_empty()
+    { return None; }
+    let mut found = value["rows"].as_array()?.iter()
+        .filter(|r| r["text"].as_str().is_some_and(|s| s.trim() == text.trim()));
+    let row = found.next()?;
+    if found.next().is_some() || !(0.9..=1.0).contains(&row["confidence"].as_f64()?) { return None; }
+    let (x,y) = (row["x"].as_f64()?, row["y"].as_f64()?);
+    let (w,h) = (value["width"].as_u64()?, value["height"].as_u64()?);
+    (w>0 && h>0 && x>0.0 && x<1.0 && y>0.0 && y<1.0).then_some((x,y,w,h))
+}
+
 /// Parameters for [`phone_tap`].
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TapParams {
+    /// Only after the user explicitly authorizes the actual coordinate
+    /// action on a checkout screen. Bypasses the optional checkout guard.
+    #[serde(default)]
+    pub confirm_checkout: bool,
     /// Horizontal position, normalized 0–1 (0 = left edge, 1 = right edge).
     #[schemars(range(min = 0.0, max = 1.0))]
     pub x: f64,
     /// Vertical position, normalized 0–1 (0 = top edge, 1 = bottom edge).
     #[schemars(range(min = 0.0, max = 1.0))]
     pub y: f64,
-    /// On by default: the result carries what the screen settled to — what
-    /// changed since your last look (`delta`), or the whole tree the first
-    /// time — so you rarely need `phone_elements` afterwards. The settled
-    /// screen is also captured but NOT sent: `phone_screenshot` returns it at
-    /// once if you need to see it. `false` skips both for the fastest bare
-    /// action.
+    /// Default true: reply with the settled screen (delta since your last
+    /// look, or the full tree); false = bare action, fastest.
     #[serde(default)]
     pub observe: Option<bool>,
 }
@@ -75,8 +115,8 @@ pub struct ScrollParams {
     /// Vertical scroll delta. **Positive dy reveals content farther down**;
     /// negative dy reveals content above. ~80 ≈ 15% of a screen, ~400 ≈ 75%.
     pub dy: f64,
-    /// Default true: return what the screen settled to (as on phone_tap).
-    /// `false` for the fastest bare action.
+    /// Default true: reply with the settled screen (delta since your last
+    /// look, or the full tree); false = bare action, fastest.
     #[serde(default)]
     pub observe: Option<bool>,
 }
@@ -85,6 +125,10 @@ pub struct ScrollParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TypeParams {
+    /// With permission, replace clipboard locally (30s expiry). Briefly switches apps.
+    /// Requires an empty focused field. No secrets, clear, budget or continuation.
+    #[serde(default)]
+    pub paste: bool,
     /// Unicode text to start typing, up to 20000 scalars. Omit when continuing.
     #[schemars(length(max = 20000))]
     pub text: Option<String>,
@@ -96,18 +140,40 @@ pub struct TypeParams {
     pub budget_ms: Option<u64>,
     /// Clear the bound field first. Never combine with continue_token.
     pub clear: Option<bool>,
-    /// Default true: return the settled screen change after a completed action.
+    /// One line only: press Return once after the focused field reads back as this
+    /// text. Unproven: Return is withheld (submit_withheld); check the screen, then
+    /// phone_key return alone. Not with paste or continue_token.
+    #[serde(default)]
+    pub submit: bool,
+    /// Default true: reply with the settled screen (delta since your last
+    /// look, or the full tree); false = bare action, fastest.
     pub observe: Option<bool>,
 }
 
 impl TypeParams {
     fn action(&self) -> Result<serde_json::Value, &'static str> {
+        if self.submit
+            && (self.paste || self.continue_token.is_some()
+                || self.text.as_deref().is_none_or(|text| text.is_empty() || text.contains(['\n', '\r'])))
+        {
+            return Err("submit needs one line of non-empty text, without paste or continue_token. Nothing was sent.");
+        }
+        if self.paste {
+            if let Some(text) = self.text.as_deref().filter(|s| !s.is_empty()
+                && s.chars().count() <= 1000 && !s.chars().any(char::is_control)
+                && self.continue_token.is_none() && self.budget_ms.is_none() && self.clear.is_none())
+            {
+                return Ok(serde_json::json!({"type":"paste","text":text}));
+            }
+            return Err("Paste requires 1..1000 non-control characters without clear, budget or continuation.");
+        }
         match (&self.text, &self.continue_token) {
             (Some(text), None) if text.chars().count() <= MAX_TEXT_CHARS
                 && self.budget_ms.is_none_or(|ms| (6000..=15000).contains(&ms)) => {
                 let mut action = serde_json::json!({"type":"text", "text":text});
                 if let Some(clear) = self.clear { action["clear"] = clear.into(); }
                 if let Some(budget) = self.budget_ms { action["budget_ms"] = budget.into(); }
+                if self.submit { action["submit"] = true.into(); }
                 Ok(action)
             }
             (None, Some(token)) if self.clear.is_none() && self.budget_ms.is_none()
@@ -122,6 +188,7 @@ impl TypeParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HomeLayoutParams {
+    /// One zero-based home page to read; omit to read every page and folder.
     pub page: Option<usize>,
     /// Omit to read. `backup` saves the current layout on the Mac; `preview`
     /// shows what writing `file` would change, by app identifier; `apply`
@@ -142,7 +209,8 @@ pub struct HomeLayoutParams {
 #[serde(deny_unknown_fields)]
 pub struct AppsParams {
     /// The app's name as a person would say it (微信, WeChat, 招商银行, Settings)
-    /// or a bundle id. 1–100 characters.
+    /// or a bundle id. 1–100 characters. Omit to list this phone's installed apps.
+    #[serde(default)]
     pub query: String,
     /// `auto` (default: the phone's own app list, then the bundled catalog,
     /// then the App Store), `installed`, `catalog` (offline), or `apple`.
@@ -163,6 +231,17 @@ pub struct AppsParams {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ElementsParams {
+    /// Post-read view: app, interactive, focused, or changed (requires since).
+    pub scope: Option<String>,
+    /// Complete prior snapshot for deltas; incompatible with bounded mode.
+    pub since: Option<String>,
+    /// auto (default) or bounded: cap the first native source request, returning a partial view.
+    pub read_mode: Option<String>,
+    /// bounded only: native depth cap 1..16 (default 8).
+    pub max_depth: Option<u32>,
+    /// bounded only: native node cap 1..1500 (default 500).
+    pub max_nodes: Option<u32>,
+
     /// Show off-screen/not-drawn rows individually in the text, with their
     /// original indexes and hidden state, instead of a five-label summary.
     /// The 200-row / 32 KiB text budget still applies. Scroll them into view
@@ -184,7 +263,7 @@ pub struct ElementsParams {
     pub limit: Option<usize>,
     /// Text read from a fresh screenshot (Vision OCR) for screens the tree
     /// cannot describe (games, canvases, video): `auto` adds it only when the
-    /// tree has no interactive rows, `force` always, `off` (default) never.
+    /// tree has no interactive rows or a full read fails, `force` always, `off` (default) never.
     #[serde(default)]
     pub ocr: Option<String>,
 }
@@ -208,8 +287,8 @@ pub struct TapLabelParams {
     /// The element's visible accessibility label, exactly as shown by
     /// `phone_elements` (e.g. "新备忘录", "Connect").
     pub label: String,
-    /// Default true: return what the screen settled to (as on phone_tap).
-    /// `false` for the fastest bare action.
+    /// Default true: reply with the settled screen (delta since your last
+    /// look, or the full tree); false = bare action, fastest.
     #[serde(default)]
     pub observe: Option<bool>,
 }
@@ -222,8 +301,8 @@ pub struct TapElementParams {
     pub element: usize,
     /// Snapshot token from the same `phone_elements` response.
     pub snapshot: String,
-    /// Default true: return what the screen settled to (as on phone_tap).
-    /// `false` for the fastest bare action.
+    /// Default true: reply with the settled screen (delta since your last
+    /// look, or the full tree); false = bare action, fastest.
     #[serde(default)]
     pub observe: Option<bool>,
 }
@@ -232,10 +311,61 @@ pub struct TapElementParams {
 /// than a full-resolution capture.
 const DEFAULT_SCREENSHOT_MAX_SIDE: u32 = 1200;
 
+/// Longest sides `phone_screenshot` steps down through, largest first, until
+/// the base64 image fits [`SCREENSHOT_BUDGET_BYTES`] (the daemon's element
+/// read does the same, `scope::IMAGE_SIDES`).
+const SCREENSHOT_SIDES: [u32; 3] = [1200, 800, 500];
+
+/// Longest base64 image one `phone_screenshot` reply carries: clients hand
+/// the model a result of this size whole.
+const SCREENSHOT_BUDGET_BYTES: usize = 1_500_000;
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StatusFields {
+    /// Wait up to 300 seconds for readiness without triggering a reconnect.
+    #[schemars(range(max = 300))]
+    pub wait_secs: Option<u64>,
+    /// Only these top-level fields, e.g. ["drivable","hint"]. Missing fields are null.
+    #[serde(default)]
+    pub fields: Option<Vec<String>>,
+}
+
+fn status_fields(value: serde_json::Value, fields: Option<&[String]>) -> serde_json::Value {
+    let Some(fields) = fields else { return value };
+    serde_json::Value::Object(fields.iter().map(|key| (key.clone(), value[key].clone())).collect())
+}
+
+#[derive(Default)]
+struct ShotFiles(std::sync::Mutex<std::collections::VecDeque<tempfile::NamedTempFile>>);
+
+impl ShotFiles {
+    fn save(&self, bytes: &[u8]) -> anyhow::Result<serde_json::Value> {
+        use std::io::Write;
+        anyhow::ensure!(bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") &&
+            &bytes[12..16] == b"IHDR", "expected a PNG screenshot");
+        let width = u32::from_be_bytes(bytes[16..20].try_into()?);
+        let height = u32::from_be_bytes(bytes[20..24].try_into()?);
+        anyhow::ensure!(width > 0 && height > 0, "invalid PNG dimensions");
+        let mut file = tempfile::Builder::new().prefix("iphone-use-").suffix(".png").tempfile()?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        let metadata = serde_json::json!({"path":file.path(),"width":width,"height":height});
+        let mut files = self.0.lock().map_err(|_| anyhow::anyhow!("screenshot storage unavailable"))?;
+        files.push_back(file);
+        while files.len() > 8 { files.pop_front(); }
+        Ok(metadata)
+    }
+}
+
 /// Parameters for [`phone_screenshot`].
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScreenshotParams {
+    /// False returns a private temporary PNG path and dimensions on the MCP host.
+    /// The last eight paths per instance live until this MCP process exits.
+    #[serde(default)]
+    pub inline: Option<bool>,
     /// Longest side of the image in pixels. Default 1200, which reads fine and
     /// costs ~0.9k image tokens instead of ~1.5k at full resolution; ask for
     /// 0 (full resolution) only to read very small text.
@@ -263,6 +393,12 @@ pub struct ScreenFrameParams {
 #[derive(Debug,Default,Deserialize,Serialize,JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadValueParams {
+    /// Original phone_elements row index; use together with snapshot, instead of identifier/label/kind.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub element:Option<usize>,
+    /// Snapshot returned by phone_elements for the selected row; stale trees refuse.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub snapshot:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub identifier:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -279,10 +415,11 @@ pub struct ReadValueParams {
 #[serde(deny_unknown_fields)]
 pub struct KeyParams {
     /// Supported names: `return`/`enter`, `escape`, `space`, `tab`,
-    /// `delete`/`backspace`, `up`, `down`, `left`, `right`.
+    /// `delete`/`backspace`, `up`, `down`, `left`, `right`. Alias: `key`.
+    #[serde(alias = "key")]
     pub name: String,
-    /// Default true: return what the screen settled to (as on phone_tap).
-    /// `false` for the fastest bare action.
+    /// Default true: reply with the settled screen (delta since your last
+    /// look, or the full tree); false = bare action, fastest.
     #[serde(default)]
     pub observe: Option<bool>,
 }
@@ -291,11 +428,11 @@ pub struct KeyParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShortcutParams {
-    /// Home, Spotlight, Photos capture (`save_screenshot`), or physical-only `volume_up` / `volume_down`.
-    /// App Switcher is unsupported by the device runner.
+    /// Home, Spotlight, screen lock (`lock`), the App Switcher (`switcher`, through a hardware bridge), Photos capture
+    /// (`save_screenshot`), or physical-only `volume_up` / `volume_down`.
     pub name: String,
-    /// Default true: return what the screen settled to (as on phone_tap).
-    /// `false` for the fastest bare action.
+    /// Default true: reply with the settled screen (delta since your last
+    /// look, or the full tree); false = bare action, fastest.
     #[serde(default)]
     pub observe: Option<bool>,
 }
@@ -304,13 +441,11 @@ pub struct ShortcutParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunStepsParams {
-    /// Ordered steps. The daemon validates the whole list before sending the
-    /// first action and stops immediately when any action or wait condition
-    /// fails.
+    /// Ordered steps (max 24); validated as a whole first, stops at the
+    /// first failure.
     pub steps: Vec<PhoneStep>,
-    /// Return the screen the batch ended on (`snapshot`, `elements`, `alert`)
-    /// in the same reply, so the next decision needs no phone_elements call.
-    /// Default true; set false only when you will not look at the result.
+    /// Default true: reply with the screen the batch ended on (`snapshot`,
+    /// `elements`, `alert`); false when you will not look at it.
     #[serde(default)]
     pub observe: Option<bool>,
 }
@@ -319,8 +454,13 @@ pub struct RunStepsParams {
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PhoneDragPoint {
-    pub x: f64,
-    pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    /// Instead of x/y: the name an earlier `locate_image` step bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
     #[serde(default)]
     pub dwell_ms: u64,
 }
@@ -337,32 +477,60 @@ pub struct PhoneHoldPoint {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PhoneStep {
-    /// Tap normalized screen coordinates. Prefer `tap_locator` (durable in a
-    /// saved flow) whenever the target has a label or identifier.
+    /// Tap normalized coordinates; prefer `tap_locator` when the target has
+    /// a label or identifier.
     Tap {
+        /// Explicit user authorization of this coordinate action on checkout.
+        #[serde(default)]
+        confirm_checkout: bool,
         x: f64,
         y: f64,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
-    /// Long-press normalized screen coordinates.
+    /// Long-press normalized coordinates (duration_ms default 600).
     Longpress {
         x: f64,
         y: f64,
         #[serde(default = "default_phone_longpress_ms")]
         duration_ms: u64,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
-    /// Hold 2–5 distinct normalized points simultaneously; array length is finger count.
+    /// Hold 2–5 normalized points at once (duration_ms default 1000).
     MultiLongpress {
         points: Vec<PhoneHoldPoint>,
         #[serde(default = "default_phone_multi_longpress_ms")]
         duration_ms: u64,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
-    /// Swipe once from one normalized screen point to another.
+    /// Two-finger pinch around normalized (x,y) (default the screen centre):
+    /// `scale` below 1 zooms out (fingers close), above 1 zooms in (fingers
+    /// open); 0.2–5, not within 0.05 of 1. `angle` is the finger line in
+    /// degrees (0 = horizontal); `spread` the wider finger gap as a fraction
+    /// of the shorter screen side (0.1–0.9, default 0.6); duration_ms
+    /// 100–2000, default 500. For a stronger zoom, repeat the step.
+    Pinch {
+        #[serde(default = "default_phone_pinch_center")]
+        x: f64,
+        #[serde(default = "default_phone_pinch_center")]
+        y: f64,
+        scale: f64,
+        #[serde(default)]
+        angle: f64,
+        #[serde(default = "default_phone_pinch_spread")]
+        spread: f64,
+        #[serde(default = "default_phone_pinch_ms")]
+        duration_ms: u64,
+        /// Pause after this step, ms.
+        #[serde(default)]
+        after_ms: u64,
+    },
+    /// Swipe from (x1,y1) to (x2,y2), normalized; duration_ms default 300.
     Swipe {
         x1: f64,
         y1: f64,
@@ -370,12 +538,12 @@ pub enum PhoneStep {
         y2: f64,
         #[serde(default = "default_phone_swipe_ms")]
         duration_ms: u64,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
-    /// Hold, then drag continuously. Use either x1/y1/x2/y2 or 2–16
-    /// normalized points with optional dwell_ms at each stop. For points,
-    /// duration_ms is travel time per segment; total hold/travel/dwell <= 10s.
+    /// Hold hold_ms (500), then drag: x1/y1→x2/y2, or 2–16 `points` with a
+    /// dwell_ms each; duration_ms (300) is travel per segment; total ≤ 10 s.
     Drag {
         x1: Option<f64>,
         y1: Option<f64>,
@@ -387,119 +555,128 @@ pub enum PhoneStep {
         hold_ms: u64,
         #[serde(default = "default_phone_swipe_ms")]
         duration_ms: u64,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
     /// Tap one exact, unique accessibility label.
     TapLabel {
         label: String,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
-    /// Tap the one current element matching every supplied semantic locator
-    /// field. Zero or multiple matches send no tap.
+    /// Tap the single element matching every locator field; zero or several
+    /// matches send nothing.
     TapLocator {
         locator: PhoneElementLocator,
-        /// `point`: tap the centre of the element's live frame instead of
-        /// XCUIElement's click — for custom controls that ACK a click and do
-        /// nothing. Default `element`.
+        /// `point` taps the live frame's centre instead of XCUIElement's
+        /// click (custom controls that ACK and do nothing); default `element`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         via: Option<String>,
-        /// Pass instead of failing when no element matches — for screens that
-        /// appear only sometimes ("Not now", "Skip"). Nothing is sent then.
+        /// Pass instead of failing when nothing matches (screens that appear
+        /// only sometimes: "Not now", "Skip").
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         if_present: bool,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
-    /// Type Unicode text into the focused field. `clear=true` clears that field
-    /// immediately before inserting the text as one compound action.
+    /// Type Unicode text into the focused field; clear=true empties it first.
     Type {
         text: String,
         #[serde(default)]
         clear: bool,
-        /// Optional per-call typing budget (6000..15000 ms).
+        /// Typing budget, 6000..15000 ms.
         #[schemars(range(min = 6000, max = 15000))]
         budget_ms: Option<u64>,
+        /// Press Return once, only after the focused field reads back as this
+        /// one-line text; otherwise the batch stops with submit_withheld.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        submit: bool,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
-    /// Continue only the unsent suffix held under a single-use original-field token.
+    /// Continue the unsent suffix of a type step with its single-use token.
     TypeContinue {
         #[schemars(length(min = 64, max = 64), regex(pattern = "^[0-9a-f]{64}$"))]
         continue_token: String,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
-    /// Send one supported device-native key.
+    /// Send one device key (return, escape, space, tab, delete, up, down,
+    /// left, right). `key` is accepted for `name`.
     Key {
+        #[serde(alias = "key")]
         name: String,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
-    /// Trigger Home or Spotlight.
+    /// `home`, `spotlight`, `lock`, `save_screenshot`, `volume_up`, or `volume_down`.
     Shortcut {
         name: String,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
-    /// Scroll with the same normalized anchor and deltas as `phone_scroll`.
+    /// Scroll as `phone_scroll`: normalized anchor x,y; deltas dx,dy in
+    /// points, positive dy reveals content below.
     Scroll {
         x: f64,
         y: f64,
         dx: f64,
         dy: f64,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
-    /// Launch or foreground an installed app: give exactly one of `bundle`
-    /// (its exact bundle identifier) or `app` (its name — 微信, WeChat,
-    /// 招商银行, Settings — which the daemon resolves through phone_apps; a
-    /// loose name that starts a word of exactly one installed app's name also
-    /// launches it, and the step's `resolved` says which; an ambiguous or
-    /// unknown name is refused with candidates, nothing sent).
+    /// Launch or foreground an app: exactly one of `bundle` (bundle id;
+    /// `bundle_id` is accepted) or `app` (name, resolved as phone_apps does;
+    /// ambiguous or unknown names are refused with candidates, nothing sent).
     LaunchApp {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, alias = "bundle_id", skip_serializing_if = "Option::is_none")]
         bundle: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app: Option<String>,
-        /// Quit the app first so it opens on its first screen, not the page
-        /// it was left on (flows recorded on the phone start there).
+        /// Quit first so it opens on its first screen (where recorded flows
+        /// start).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         fresh: bool,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
-    /// Open a link (`https://…`, or a deep link such as `weixin://`) with
-    /// the app iOS assigns to it. http/https always work; other schemes
-    /// (tel, sms, mailto, app deep links) are refused unless the operator
-    /// allowed them in IPHONE_USE_ALLOW_URL_SCHEMES. It leaves the current
-    /// app, so guard the next screen with `wait_for`.
+    /// Open a link with the app iOS assigns it. http/https always; other
+    /// schemes only if IPHONE_USE_ALLOW_URL_SCHEMES allows them. Leaves the
+    /// current app: guard the next screen with `wait_for`.
     OpenUrl {
         url: String,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
-    /// Navigate back inside the current application.
+    /// Navigate back inside the current app.
     Back {
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
-    /// Press a button on a system alert (UIAlertController) through the device runner's
-    /// native alert route — the only path that actually acts on one; taps on
-    /// alert buttons are acknowledged without effect. Give the exact button
-    /// text, or `action: accept|dismiss` for the default/cancel button. Fails
-    /// closed when no alert is showing.
+    /// Press a system-alert button natively — the only path that acts on one
+    /// (taps on alert buttons ACK without effect). Exact `button` text, or
+    /// `action: accept|dismiss`. Fails when no alert is showing.
     Alert {
         #[serde(default)]
         button: Option<String>,
         #[serde(default)]
         action: Option<String>,
-        /// Pass instead of failing when no alert is up — for prompts that
-        /// appear only sometimes ("Allow Paste"). Flows using it need a
-        /// client that knows it.
+        /// Pass instead of failing when no alert is up (prompts that appear
+        /// only sometimes: "Allow Paste").
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         if_present: bool,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
@@ -508,15 +685,14 @@ pub enum PhoneStep {
         #[serde(default)]
         column: usize,
         value: String,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
-    /// Invoke a named affordance on a snapshot-bound element: toggle a
-    /// switch, increment/decrement or adjust a slider or stepper, and the
-    /// other names in phone_capabilities (`perform_actions`). `element` and
-    /// `snapshot` come from phone_elements. Snapshot-bound, so not for saved
-    /// flows. `value` only with `adjust`; `duration_ms` only with
-    /// `menu`/`force_press`. Verify the new `value` with wait_for.
+    /// Invoke an affordance (toggle, increment, decrement, adjust, …; see
+    /// phone_capabilities perform_actions) on `element`+`snapshot` from
+    /// phone_elements; not for saved flows. `value` only with adjust;
+    /// `duration_ms` only with menu/force_press. Verify with wait_for.
     Perform {
         element: u64,
         snapshot: String,
@@ -525,12 +701,14 @@ pub enum PhoneStep {
         value: Option<String>,
         #[serde(default)]
         duration_ms: Option<u64>,
+        /// Pause after this step, ms.
         #[serde(default)]
         after_ms: u64,
     },
-    /// Poll until the expectation holds. For tree waits, timeout_ms:0 makes
-    /// one observation attempt bounded to 500ms, without polling or read retry.
-    /// Use observe:false to omit the separate final batch observation.
+    /// Poll until `expect` holds (timeout_ms default 15000, at most 30000, or
+    /// 60000 with ocr_present/ocr_absent; poll_ms default 250, 50..1000);
+    /// timeout_ms:0 is one 500 ms observation without polling. All waits and
+    /// pauses in one batch add up to at most 60000 ms; split longer waits.
     WaitFor {
         expect: PhoneUiExpectation,
         #[serde(default = "default_phone_wait_ms")]
@@ -538,7 +716,49 @@ pub enum PhoneStep {
         #[serde(default = "default_phone_poll_ms")]
         poll_ms: u64,
     },
-    /// A short animation pause. Prefer `wait_for` for correctness.
+    /// Check a fresh fixed screen region against a PNG reference before later input.
+    AssertImage { expect: iu_core::image_assertion::ImageAssertion },
+    /// Find a PNG reference inside a region of one fresh frame; exactly one
+    /// match binds its centre to `bind` for later `tap_at` / drag `points[].at`.
+    /// No match or several stop the batch with the candidates; nothing after is sent.
+    /// With `count` (1..8) and no `bind` it only checks that exactly that
+    /// many copies are there (a verification after save).
+    LocateImage {
+        expect: iu_core::image_assertion::ImageLocate,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
+    },
+    /// Tap the point an earlier `locate_image` step in this batch bound.
+    TapAt {
+        at: String,
+        /// Pause after this step, ms.
+        #[serde(default)]
+        after_ms: u64,
+    },
+    /// Replace an ordinary text field's whole value without typing it key by
+    /// key: `element`+`snapshot` from phone_elements (stale trees refuse);
+    /// `value` up to 1000 characters, "" clears. Password fields are refused
+    /// before anything is sent (phone_login or a private hold instead).
+    /// Batches only: flows and suites refuse it.
+    SetValue {
+        element: u64,
+        snapshot: String,
+        value: String,
+        /// Pause after this step, ms.
+        #[serde(default)]
+        after_ms: u64,
+    },
+    /// Tap only an explicit hide-keyboard control (never Done, Return or
+    /// Search, so nothing is submitted). No keyboard up is a no-op success; a
+    /// keyboard without such a control fails the step.
+    KeyboardDismissOnly {
+        /// Pause after this step, ms.
+        #[serde(default)]
+        after_ms: u64,
+    },
+    /// Fixed pause, 1..3000 ms; prefer `wait_for`.
     Pause { ms: u64 },
 }
 
@@ -556,18 +776,16 @@ pub struct PhoneUiExpectation {
     /// Every locator in this list must match no current element.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub absent: Vec<PhoneWaitSelector>,
-    /// Text that must be visible, read by OCR from screenshots — for canvas
-    /// screens (games, Flutter/Unity) whose element tree has no labels, e.g.
-    /// waiting out a game's loading screen. Case and spaces are ignored.
-    /// Cannot be combined with application/present/absent in one wait_for;
-    /// such a wait may take timeout_ms up to 60000.
+    /// Text that must be visible, read by OCR — for canvas screens (games,
+    /// Flutter/Unity) with no labels. Case and spaces ignored; not combinable
+    /// with application/present/absent; timeout_ms may reach 60000.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ocr_present: Vec<String>,
     /// Text that must not be visible (a loading caption), read by OCR.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ocr_absent: Vec<String>,
-    /// Wait until each absent target has first appeared and then disappeared;
-    /// use for loaders that may start after the preceding action returns.
+    /// Each absent target must first appear, then disappear (loaders that
+    /// start after the preceding action returns).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub absent_after_present: bool,
 }
@@ -587,12 +805,22 @@ pub struct PhoneElementLocator {
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// Case-sensitive literal substring of the value; never proven for password
+    /// fields or truncated values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 1000))]
+    pub value_contains: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible: Option<bool>,
+    /// The element must be inside the one element these conditions match, e.g.
+    /// {"kind":"Cell","label":"Alice"}. Several matches: container_ambiguous,
+    /// nothing sent. Needs another condition beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<iu_core::container_locator::ContainerLocator>,
 }
 
 fn default_phone_wait_ms() -> u64 {
@@ -605,6 +833,18 @@ fn default_phone_longpress_ms() -> u64 {
 
 fn default_phone_multi_longpress_ms() -> u64 {
     1000
+}
+
+fn default_phone_pinch_center() -> f64 {
+    0.5
+}
+
+fn default_phone_pinch_spread() -> f64 {
+    iu_core::pinch::DEFAULT_SPREAD
+}
+
+fn default_phone_pinch_ms() -> u64 {
+    iu_core::pinch::DEFAULT_DURATION_MS
 }
 
 fn default_phone_swipe_ms() -> u64 {
@@ -745,6 +985,7 @@ pub struct FlowReportParams {
 /// MCP server that forwards tool calls to the iphone-use daemon.
 #[derive(Clone)]
 pub struct PhoneHandler {
+    shot_files: std::sync::Arc<ShotFiles>,
     daemon: DaemonClient,
     /// The most recent failed `phone_flow_run`, kept so `phone_flow_report`
     /// can file an issue with the real failure instead of a retelling.
@@ -788,7 +1029,7 @@ pub struct LoginParams {
 #[derive(Debug, Default, serde::Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReconnectParams {
-    /// Wait up to this many seconds (1–300) for the outcome instead of
+    /// Total budget including the reconnect POST (1–300 seconds) instead of
     /// returning at once: the call returns when the phone is drivable, a
     /// blocker appears (setup_blocked_on, e.g. the passcode), or the time is
     /// up — with the compact final state (a blocker other than the passcode
@@ -800,8 +1041,76 @@ pub struct ReconnectParams {
 
 /// Longest `phone_reconnect` may wait.
 const RECONNECT_MAX_WAIT_SECS: u64 = 300;
-/// How often a waiting `phone_reconnect` reads the status.
-const RECONNECT_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+type McpContext = rmcp::service::RequestContext<rmcp::RoleServer>;
+
+/// Only phases actually observed by this MCP session. The daemon can move
+/// through several states between polls, so these are offsets, not exact spans.
+fn reconnect_stage(s: &crate::types::StatusResponse) -> &str {
+    if s.drivable == Some(true) && s.reconnecting != Some(true) { return "ready"; }
+    if s.setup_blocked_on.as_deref().is_some_and(|v| !v.is_empty()) { return "blocked"; }
+    if s.setup_phase.as_deref() == Some("building") {
+        let message = s.setup_message.as_deref().unwrap_or_default();
+        if message.starts_with("launching") { return "launching"; }
+        if message.starts_with("reusing") { return "cache_hit"; }
+    }
+    s.setup_phase.as_deref().filter(|v| !v.is_empty())
+        .or(s.device_state.as_deref()).unwrap_or("connecting")
+}
+
+/// The stage with what setup says it is doing, for a person watching.
+fn reconnect_stage_detail(s: &crate::types::StatusResponse) -> String {
+    let stage = reconnect_stage(s);
+    match s.setup_message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        Some(message) if !matches!(stage, "ready" | "connecting") => format!("{stage}: {message}"),
+        _ => stage.to_owned(),
+    }
+}
+
+/// Close the observed stages: each lasted until the next one was seen, the
+/// last until the wait ended.
+fn with_stage_durations(mut stages: Vec<serde_json::Value>, total_ms: u64) -> Vec<serde_json::Value> {
+    let starts: Vec<u64> = stages.iter().map(|s| s["at_ms"].as_u64().unwrap_or(0)).collect();
+    for (index, stage) in stages.iter_mut().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(total_ms);
+        stage["ms"] = end.saturating_sub(starts[index]).into();
+    }
+    stages
+}
+
+/// "building 55 s, launching 66 s": the stages worth a second or more.
+fn slow_stages(stages: &serde_json::Value) -> String {
+    stages
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["phase"] != "ready")
+        .filter_map(|s| Some((s["phase"].as_str()?, s["ms"].as_u64()? / 1000)))
+        .filter(|(_, secs)| *secs > 0)
+        .map(|(phase, secs)| format!("{phase} {secs} s"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+async fn report_reconnect(ctx: Option<&McpContext>, elapsed: std::time::Duration, stage: &str) {
+    let Some(ctx) = ctx else { return };
+    let Some(token) = ctx.meta.get_progress_token() else { return };
+    let update = rmcp::model::ProgressNotificationParam::new(token, elapsed.as_secs_f64())
+        .with_message(format!("iPhone: {stage} ({}s)", elapsed.as_secs()));
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), ctx.peer.notify_progress(update)).await;
+}
+
+fn ocr_fallback_error(err: &crate::client::DaemonHttpError) -> Option<&'static str> {
+    let body: serde_json::Value = serde_json::from_str(&err.body).ok()?;
+    if body.get("blocked_by").is_some() || body.get("alert").is_some()
+        || body["foreground_check"] == "system_auth_prompt" || body["transitioning"] == true
+    { return None; }
+    match (err.status.as_u16(), body["error"].as_str()?) {
+        (409, "foreground_unproven") if body["foreground_check"] == "no_hit_majority" => Some("foreground_unproven"),
+        (504, "runner_source_timeout") => Some("runner_source_timeout"),
+        (502, "runner_source_failed") => Some("runner_source_failed"),
+        _ => None,
+    }
+}
 
 /// What a waiting reconnect reports: the fields that decide the next step.
 fn reconnect_brief(status: &crate::types::StatusResponse) -> serde_json::Value {
@@ -860,7 +1169,7 @@ fn reconnect_setup_retry(status: &crate::types::StatusResponse) -> Option<(u64, 
 /// person's live panel and the device-service calls that need no runner
 /// (home layout, apps, install, location) never wake a phone.
 const RECONNECT_ON_USE_TOOLS: &[&str] = &[
-    "phone_screenshot", "phone_tap", "phone_scroll", "phone_type", "phone_key", "phone_shortcut",
+    "phone_ocr", "phone_screenshot", "phone_tap", "phone_tap_text", "phone_scroll", "phone_type", "phone_key", "phone_shortcut",
     "phone_run_steps", "phone_read_value", "phone_subtree", "phone_elements", "phone_tap_element",
     "phone_tap_label", "phone_collect_list", "phone_scroll_find", "phone_login", "phone_flow_run",
     "phone_jev_run", "phone_record",
@@ -929,6 +1238,7 @@ fn reconnect_on_use_stopped(tool: &str, wait: &ReconnectWait) -> CallToolResult 
         "starting the device runner may need the passcode on the iPhone to allow automation. If the phone shows that prompt, ask the person to enter it there (never ask for the passcode itself), then call this tool again; if no prompt is showing, check phone_status (hint, setup_message) and the phone's connection instead."
     } else {
         match wait.outcome {
+            "refused" => "the status probe was refused; check access and rate limits before continuing.",
             "retrying" => "the daemon is retrying on its own; call this tool again after wait.status.setup_retry.next_in_secs before asking a person to act.",
             "blocked" => "a person has to clear wait.status.setup_blocked_on (see wait.status.hint) before the phone can be used; tell them, then call this tool again.",
             "stopped" => "the phone was handed to a person or the session was ended on the phone; ask before taking it back.",
@@ -946,7 +1256,7 @@ fn reconnect_on_use_stopped(tool: &str, wait: &ReconnectWait) -> CallToolResult 
         "wait": wait.json,
     })
     .to_string();
-    CallToolResult::error(vec![Content::text(text)])
+    CallToolResult::error(vec![ContentBlock::text(text)])
 }
 
 /// What a waiting reconnect ended on.
@@ -1047,7 +1357,8 @@ pub struct CollectListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
     /// Element kind of one list row (default `Cell`; e.g. `StaticText`,
-    /// `Button`, `Link`). A row without a label is named by its texts.
+    /// `Button`, `Link`). A row without a label is named by its texts; child
+    /// text a labelled row's own label lacks is listed after `+`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_kind: Option<String>,
     /// Only rows whose centre lies in this normalized `[x, y, w, h]` area,
@@ -1206,7 +1517,7 @@ impl PhoneHandler {
     /// released, and never under a shared `IPHONE_USE_OWNER` name, which
     /// another process may be using right now.
     pub async fn release_own_leases(&self) {
-        if std::env::var("IPHONE_USE_OWNER").is_ok_and(|v| !v.trim().is_empty()) {
+        if observer() || std::env::var("IPHONE_USE_OWNER").is_ok_and(|v| !v.trim().is_empty()) {
             return;
         }
         let mut clients = vec![self.daemon.clone()];
@@ -1235,6 +1546,7 @@ impl PhoneHandler {
     ) -> Self {
         Self {
             daemon,
+            shot_files: Default::default(),
             last_flow_failure: std::sync::Arc::new(std::sync::Mutex::new(None)),
             progress: std::sync::Arc::default(),
             profile,
@@ -1301,7 +1613,7 @@ impl PhoneHandler {
             .as_ref()
             .is_some_and(|json| json.get("no_progress").is_some());
         if let Some(line) = line.filter(|_| !daemon_said) {
-            result.content.push(Content::text(line));
+            result.content.push(ContentBlock::text(line));
         }
         result
     }
@@ -1319,7 +1631,7 @@ impl PhoneHandler {
     /// runs the tool (with a line saying it reconnected), `Err(result)`
     /// returns that instead. Anything unexpected runs the tool unchanged, so
     /// the daemon's own refusal still reaches the model.
-    async fn reconnect_for_use(&self, tool: &str) -> Result<Option<String>, CallToolResult> {
+    async fn reconnect_for_use(&self, tool: &str, ctx: &McpContext) -> Result<Option<String>, CallToolResult> {
         if self.usable_recently() {
             return Ok(None);
         }
@@ -1330,19 +1642,23 @@ impl PhoneHandler {
         if !may_reconnect_for_use(&status, self.daemon.owner()) {
             return Ok(None);
         }
+        let started = tokio::time::Instant::now();
         if status.reconnecting != Some(true) {
             if let Err(error) = self.daemon.reconnect().await {
                 tracing::debug!("reconnect on use failed: {error:#}");
-                return Ok(None);
+                return Err(not_sent_result("reconnect_unconfirmed",
+                    format!("{tool} not sent. Check phone_status before retrying. {error:#}")));
             }
         }
         self.progress_reset();
-        let wait = self.wait_until_drivable(RECONNECT_ON_USE_BUDGET).await;
+        let wait = self.wait_until_drivable(started, RECONNECT_ON_USE_BUDGET, Some(ctx)).await;
         if wait.outcome == "drivable" {
             self.note_usable(true);
+            let stages = slow_stages(&wait.json["observed_phases"]);
             return Ok(Some(format!(
-                "the phone was released after the last task; brought it back for this call in {} s",
-                wait.json["waited_secs"]
+                "the phone was released after the last task; brought it back for this call in {} s{}",
+                wait.json["waited_secs"],
+                if stages.is_empty() { String::new() } else { format!(" ({stages})") }
             )));
         }
         Err(reconnect_on_use_stopped(tool, &wait))
@@ -1351,8 +1667,10 @@ impl PhoneHandler {
     /// Poll status until the phone is drivable, a blocker settles, the
     /// supervisor's own retry is still to come, or `budget` runs out
     /// (`phone_reconnect wait_secs`, and the on-use reconnect).
-    async fn wait_until_drivable(&self, budget: std::time::Duration) -> ReconnectWait {
-        let started = tokio::time::Instant::now();
+    async fn wait_until_drivable(&self, started: tokio::time::Instant, budget: std::time::Duration, ctx: Option<&McpContext>) -> ReconnectWait {
+        let mut stages = Vec::new();
+        let mut last_update = started;
+        let mut last_stage = String::new();
         let deadline = started + budget;
         let mut last_status = None;
         let mut last_error: Option<String> = None;
@@ -1382,11 +1700,29 @@ impl PhoneHandler {
                             None
                         }
                     };
+                    let phase = reconnect_stage(&status);
+                    let changed = phase != last_stage;
+                    if changed && stages.len() < 32 {
+                        stages.push(serde_json::json!({"phase":phase,"at_ms":started.elapsed().as_millis() as u64}));
+                    }
+                    if changed || last_update.elapsed().as_secs() >= 5 {
+                        last_stage = phase.to_owned();
+                        last_update = tokio::time::Instant::now();
+                        report_reconnect(ctx, started.elapsed(), &reconnect_stage_detail(&status)).await;
+                    }
                     last_status = Some(status);
                     last_error = None;
                     if let Some(done) = done {
                         break done;
                     }
+                }
+                Err(e) if e.downcast_ref::<crate::client::DaemonHttpError>()
+                    .is_some_and(|err| matches!(err.status.as_u16(), 401 | 403 | 429)) => {
+                    // Credentials can change during startup. Do not poll a
+                    // refusal into a lockout or publish a stale ready verdict.
+                    last_status = None;
+                    last_error = Some("status refused; check access or rate limit before a new request".into());
+                    break "refused";
                 }
                 Err(e) => last_error = Some(format!("{e:#}")),
             }
@@ -1394,7 +1730,12 @@ impl PhoneHandler {
             if now >= deadline {
                 break "timeout";
             }
-            tokio::time::sleep(std::cmp::min(RECONNECT_POLL, deadline - now)).await;
+            // Probe more closely at launch, without hammering slow setup work.
+            let ms = match last_stage.as_str() {
+                "launching" | "cache_hit" | "ready" | "reconnecting" | "connecting" => 500,
+                _ => 1500,
+            };
+            tokio::time::sleep_until(deadline.min(now + std::time::Duration::from_millis(ms))).await;
         };
         // Out of time with the supervisor still retrying a blocker: say so,
         // rather than a bare timeout or a settled blocker.
@@ -1408,6 +1749,8 @@ impl PhoneHandler {
         let mut wait = serde_json::json!({
             "outcome": outcome,
             "waited_secs": started.elapsed().as_secs(),
+            "elapsed_ms": started.elapsed().as_millis(),
+            "observed_phases": with_stage_durations(stages, started.elapsed().as_millis() as u64),
             "status": last_status.as_ref().map(reconnect_brief),
         });
         if let Some(error) = last_error {
@@ -1434,41 +1777,49 @@ impl PhoneHandler {
 impl PhoneHandler {
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "List installed local iPhone instances and their read-only status. This inventory is not a list of paired/connected devices. For recovery_owner=unconfigured, inspect xcrun devicectl list devices and run iphone-use doctor on the daemon host; ask which phone when ambiguous. Does not start, reconnect or claim a phone. Pass instance in any phone_* call to choose one; omitted instance preserves this MCP server's configured daemon. Missing/invalid instances never fall back to another phone."
+        description = "List installed local daemons, read-only. Does not claim or reconnect. Choose by device and pass instance on each other call. Omission uses the configured daemon. For unconfigured targets check devicectl and iphone-use doctor on the host."
     )]
     async fn phone_instances(&self) -> CallToolResult {
         let names = match crate::instances::names() {
             Ok(names) => names,
-            Err(_) => return CallToolResult::error(vec![Content::text("installed-instance discovery failed")]),
+            Err(_) => return CallToolResult::error(vec![ContentBlock::text("installed-instance discovery failed")]),
         };
-        let mut rows = Vec::new();
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        for name in names {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                rows.push(serde_json::json!({"instance":name,"available":false,"error":"status_not_checked_budget"}));
-                continue;
-            }
-            let handler = match self.for_instance(&name) {
-                Ok(handler) => handler,
-                Err(_) => {
-                    rows.push(serde_json::json!({"instance":name,"available":false,"error":"invalid_or_unavailable_configuration"}));
+        // Keep discovery order even when a slow daemon replies last. Dropping
+        // the JoinSet cancels outstanding GETs if the MCP request goes away.
+        use std::time::Duration;
+        use tokio::time::{timeout_at, Instant};
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut rows: Vec<_> = names.iter().map(|name| serde_json::json!({
+            "instance":name,"available":false,"error":"status_not_checked_budget"
+        })).collect();
+        let mut pending = tokio::task::JoinSet::new();
+        let mut queue = names.into_iter().enumerate();
+        loop {
+            while pending.len() < 4 && Instant::now() < deadline {
+                let Some((index, name)) = queue.next() else { break };
+                let Ok(handler) = self.for_instance(&name) else {
+                    rows[index]["error"] = "invalid_or_unavailable_configuration".into();
                     continue;
-                }
-            };
-            let status = tokio::time::timeout(remaining.min(std::time::Duration::from_secs(2)), handler.daemon.status()).await;
-            rows.push(match status {
-                Ok(Ok(status)) => serde_json::json!({"instance":name,"available":true,
+                };
+                rows[index]["error"] = "status_unavailable".into();
+                pending.spawn(async move {
+                    let until = deadline.min(Instant::now() + Duration::from_secs(2));
+                    let status = timeout_at(until, handler.daemon.status()).await;
+                    (index, name, status)
+                });
+            }
+            let Some(reply) = pending.join_next().await else { break };
+            if let Ok((index, name, Ok(Ok(status)))) = reply {
+                rows[index] = serde_json::json!({"instance":name,"available":true,
                     "drivable":status.drivable,"released":status.released,"owner":status.owner,
                     "target_configured":status.target_configured,"recovery_owner":status.recovery_owner,
                     "recovery":status.extra.get("recovery"),
-                    "device":status.extra.get("device"),"human_handoff":status.extra.get("human_handoff")}),
-                _ => serde_json::json!({"instance":name,"available":false,"error":"status_unavailable"}),
-            });
+                    "device":status.extra.get("device"),"human_handoff":status.extra.get("human_handoff")});
+            }
         }
         let body = serde_json::json!({"instances":rows,"selection":"per_call","implicit_target":"configured_daemon","scope":"installed_daemon_instances",
             "paired_device_discovery_command":"xcrun devicectl list devices"});
-        let mut result = CallToolResult::success(vec![Content::text(body.to_string())]);
+        let mut result = CallToolResult::success(vec![ContentBlock::text(body.to_string())]);
         result.structured_content = Some(body);
         result
     }
@@ -1480,18 +1831,17 @@ impl PhoneHandler {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Inspect supported UI operations and cached readiness before choosing an action. Unlike phone_status \
-        (device/setup/owner diagnostics), this names the backend's single-step, batch and perform \
-        vocabularies, observation support and accepted modes. Read-only: no device connection, wake or owner \
-        lease. supported is static; available is cached with blocked_by naming locked, released, \
-        reconnecting, human_handoff, owned_by_other or offline. ok:null is unknown, never proof of \
-        readiness. This describes UI control only, not app installation or other device management. If \
-        blocked, follow phone_status guidance instead of probing with actions."
+        description = "Supported UI operations and cached readiness: the backend's single-step, batch and perform \
+        vocabularies, observation support and accepted modes (phone_status covers \
+        device/setup/owner). Read-only: no device connection, wake or lease. supported is static; \
+        available is cached, blocked_by names locked, released, reconnecting, human_handoff, \
+        owned_by_other or offline; ok:null is unknown, never readiness. UI control only, not app \
+        install or device management. If blocked, follow phone_status."
     )]
     async fn phone_capabilities(&self) -> CallToolResult {
         match self.daemon.capabilities().await {
             Ok(response) => daemon_read_result(&response),
-            Err(e) => CallToolResult::error(vec![Content::text(format!(
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "capabilities failed: {e:#}"
             ))]),
         }
@@ -1499,25 +1849,25 @@ impl PhoneHandler {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Read task performance aggregates for this MCP client's X-Phone-Owner on the selected instance. \
-        Includes recorded HTTP-call counts, batch/flow usage, stale/unknown outcomes, losses and p50/p95 call latency. \
-        HTTP calls are not model turns or token usage; model_round_trips remains null without a complete declared trace. \
-        Read-only: no phone connection, Runner launch or control lease. Default latest 5 open and recent runs, maximum \
-        20 per section and a shared 12 KiB row budget; omitted counts and truncated state are explicit. Never reconnect \
-        solely for metrics. Global cross-owner loss counters are excluded."
+        description = "Task performance aggregates for this client's X-Phone-Owner on the selected instance: \
+        HTTP-call counts, batch/flow usage, stale/unknown outcomes, losses, p50/p95 latency. HTTP \
+        calls are not model turns or tokens; model_round_trips stays null without a complete \
+        declared trace. Read-only: no connection, runner launch or lease — never reconnect for \
+        metrics. Default the latest 5 open and recent runs, max 20 per section, 12 KiB row budget; \
+        omitted counts and truncation are explicit."
     )]
     async fn phone_metrics(&self, Parameters(params): Parameters<MetricsParams>) -> CallToolResult {
         let limit = params.limit.unwrap_or(5);
         if !(1..=20).contains(&limit) {
-            return CallToolResult::error(vec![Content::text("limit must be between 1 and 20")]);
+            return CallToolResult::error(vec![ContentBlock::text("limit must be between 1 and 20")]);
         }
         let response = match self.daemon.metrics().await {
             Ok(response) => response,
-            Err(error) => return CallToolResult::error(vec![Content::text(format!("metrics failed: {error:#}"))]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(format!("metrics failed: {error:#}"))]),
         };
         if !response.ok() { return daemon_read_result(&response); }
         let Some(body) = response.json.as_ref().filter(|body| body.get("ok").and_then(serde_json::Value::as_bool) == Some(true)) else {
-            return CallToolResult::error(vec![Content::text("metrics response did not contain a valid report")]);
+            return CallToolResult::error(vec![ContentBlock::text("metrics response did not contain a valid report")]);
         };
         let owner = self.daemon.owner().trim();
         let mut budget = 12 * 1024;
@@ -1526,19 +1876,19 @@ impl PhoneHandler {
             "truncated":false});
         for section in ["open", "recent"] {
             let Some(rows) = body.get(section).and_then(serde_json::Value::as_array) else {
-                return CallToolResult::error(vec![Content::text("metrics report is missing its open/recent arrays")]);
+                return CallToolResult::error(vec![ContentBlock::text("metrics report is missing its open/recent arrays")]);
             };
             let mut ordered = Vec::with_capacity(rows.len());
             for row in rows {
                 if row.pointer("/key/owner").and_then(serde_json::Value::as_str) != Some(owner) {
-                    return CallToolResult::error(vec![Content::text("metrics report did not match this client's owner; no run data returned")]);
+                    return CallToolResult::error(vec![ContentBlock::text("metrics report did not match this client's owner; no run data returned")]);
                 }
                 let (Some(start), Some(end), Some(incarnation)) = (
                     row.get("started_ms").and_then(serde_json::Value::as_u64),
                     row.get("ended_ms").and_then(serde_json::Value::as_u64),
                     row.pointer("/key/incarnation").and_then(serde_json::Value::as_u64),
                 ) else {
-                    return CallToolResult::error(vec![Content::text("metrics run is missing its timestamps or identity")]);
+                    return CallToolResult::error(vec![ContentBlock::text("metrics run is missing its timestamps or identity")]);
                 };
                 ordered.push(((end.max(start), incarnation), row));
             }
@@ -1547,7 +1897,7 @@ impl PhoneHandler {
             for (_, row) in ordered.into_iter().take(limit) {
                 let bytes = match serde_json::to_vec(row) {
                     Ok(bytes) => bytes.len(),
-                    Err(_) => return CallToolResult::error(vec![Content::text("could not encode metrics run")]),
+                    Err(_) => return CallToolResult::error(vec![ContentBlock::text("could not encode metrics run")]),
                 };
                 if bytes > budget { break; }
                 budget -= bytes;
@@ -1558,14 +1908,19 @@ impl PhoneHandler {
             report[format!("{section}_omitted")] = serde_json::json!(omitted);
             report[section] = serde_json::json!(selected);
         }
-        let mut result = CallToolResult::success(vec![Content::text(report.to_string())]);
+        let mut result = CallToolResult::success(vec![ContentBlock::text(report.to_string())]);
         result.structured_content = Some(report);
         result
     }
 
     #[tool(
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true),
-        description = "Read all home-screen pages, Dock, folder pages and widget stacks from the paired iPhone without opening folders, swiping, or taking screenshots. Optional page selects one zero-based page to reduce output. Requires a configured physical target reachable through usbmuxd. This metadata read does not require drivable=true or a running XCTest Runner; never reconnect or open Home solely for this read. Page indexes refer to persisted icon state, including hidden/Focus-filtered pages; they are not the visible page-control indexes. Zero-based row/col positions are derived from icon-state order and grid metrics; null positions or positions_complete=false mean unknown, never safe drag coordinates. Contains no pixel coordinates. An unreadable device returns an error rather than an empty home screen. Writing (action): backup saves the layout as a plist on the Mac; preview compares a plist with the phone by app identifier (added, removed, moved, widgets that would be lost); apply/restore replace the whole layout, only with confirm=true after the person agreed to the preview, and back up the replaced layout first. After a write read again: SpringBoard may bring App Library apps back over a few passes. Undo with action=restore."
+        description = "Read all home-screen pages, Dock, folders and widget stacks from the paired iPhone without \
+        swiping or screenshots. Needs a physical target over usbmuxd, not drivable=true or a runner: \
+        no reconnect. Page indexes are persisted icon state (hidden pages included); null row/col or \
+        positions_complete=false means unknown, never drag coordinates. action: backup (plist on the \
+        Mac), preview (diff plist vs phone), apply/restore (replace the layout; confirm=true only \
+        after the person saw the preview)."
     )]
     async fn phone_home_layout(
         &self,
@@ -1573,19 +1928,19 @@ impl PhoneHandler {
     ) -> CallToolResult {
         if let Some(action) = params.action {
             if *self.profile == ToolProfile::ReadOnly {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "home layout {action} is not available with {TOOLS_ENV}=readonly; call phone_home_layout without action to read"
                 ))]);
             }
             let body = serde_json::json!({"action": action, "file": params.file, "confirm": params.confirm});
             return match self.daemon.home_layout_write(body).await {
                 Ok(response) => daemon_read_result(&response),
-                Err(error) => CallToolResult::error(vec![Content::text(format!("home layout {error:#}"))]),
+                Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("home layout {error:#}"))]),
             };
         }
         match self.daemon.home_layout(params.page).await {
             Ok(response) => daemon_read_result(&response),
-            Err(error) => CallToolResult::error(vec![Content::text(format!(
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "home layout failed: {error:#}"
             ))]),
         }
@@ -1597,16 +1952,7 @@ impl PhoneHandler {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "Find an app's bundle id by name instead of guessing it. Read-only: \
-        it never touches the screen and takes no owner lease. Searches the phone's own app \
-        list, then a bundled catalog of popular apps (bundle ids verified against Apple's \
-        lookup API, plus Apple's built-in apps), then the App Store only when neither \
-        matched. Exact name/alias matches hide partial ones. Each candidate carries name, \
-        bundle_id, source (installed|catalog|apple), installed_verified, and publisher when \
-        known; installed_verified=false with installation_checked=false means unknown, not \
-        absent. Pick the candidate whose name and publisher fit, then launch it with \
-        launch_app bundle — or give launch_app `app` the exact name and let the daemon \
-        resolve it (it refuses ambiguous names with candidates instead of guessing)."
+        description = "Find installed apps or look up catalog and App Store candidates. Only installed_verified proves installation. installation_checked=false means unknown. Read-only, no reconnect."
     )]
     async fn phone_apps(
         &self,
@@ -1623,7 +1969,7 @@ impl PhoneHandler {
             .await
         {
             Ok(response) => daemon_read_result(&response),
-            Err(e) => CallToolResult::error(vec![Content::text(format!(
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "app lookup failed: {e:#}"
             ))]),
         }
@@ -1635,45 +1981,141 @@ impl PhoneHandler {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "Read one iPhone screen as an image/png content block when pixels matter; use phone_elements for text \
-        and semantic targets, or phone_screen to let the person watch a live MCP Apps panel. It reuses the \
-        captured settled frame after an observed action. max_side defaults to 1200; 0 requests full \
-        resolution. overlay=true draws interactive frames and their phone_elements indexes. Capture only for \
-        the current user task; private holds or offline devices can refuse it. Follow phone_status guidance \
-        instead of reconnecting for health checks. An image alone does not prove an action succeeded; check \
-        the target state or receipt."
+        description = "One PNG image (inline=false returns only a temporary host path and dimensions); phone_elements for text/targets, \
+        phone_screen for the person's live panel. Reuses the settled frame after an observed action. \
+        max_side default 1200 (0 = full resolution; an oversized image is stepped down to fit 1.5 \
+        MB); overlay=true draws interactive frames with their phone_elements indexes. Capture only \
+        for the current task; private holds or offline devices refuse. An image does not prove an \
+        action succeeded; check the state or receipt."
     )]
     async fn phone_screenshot(
         &self,
-        Parameters(ScreenshotParams { max_side, overlay }): Parameters<ScreenshotParams>,
+        Parameters(ScreenshotParams { max_side, overlay, inline }): Parameters<ScreenshotParams>,
     ) -> CallToolResult {
-        let max_side = match max_side {
+        let requested = match max_side {
             None => Some(DEFAULT_SCREENSHOT_MAX_SIDE),
             Some(0) => None,
             Some(side) => Some(side),
         };
-        match self
-            .daemon
-            .screenshot_with(max_side, overlay.unwrap_or(false))
-            .await
-        {
+        let overlay = overlay.unwrap_or(false);
+        let mut max_side = requested;
+        let mut shot = self.daemon.screenshot_with(max_side, overlay).await;
+        if inline == Some(false) {
+            return match shot.and_then(|bytes| self.shot_files.save(&bytes)) {
+                Ok(meta) => CallToolResult::success(vec![ContentBlock::text(meta.to_string())]),
+                Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("screenshot failed: {e:#}"))]),
+            };
+        }
+        // Over budget (a dense full-resolution capture): step the long side
+        // down rather than hand the client an image it will truncate or drop.
+        while let Ok(bytes) = &shot {
+            if B64.encode(bytes).len() <= SCREENSHOT_BUDGET_BYTES {
+                break;
+            }
+            let Some(smaller) = SCREENSHOT_SIDES
+                .into_iter()
+                .find(|&side| max_side.is_none_or(|current| side < current))
+            else {
+                break;
+            };
+            max_side = Some(smaller);
+            shot = self.daemon.screenshot_with(max_side, overlay).await;
+        }
+        match shot {
             Ok(bytes) if !bytes.is_empty() => {
                 let b64 = B64.encode(&bytes);
-                CallToolResult::success(vec![Content::image(b64, "image/png")])
+                let mut content = vec![ContentBlock::image(b64, "image/png")];
+                if max_side != requested {
+                    content.push(ContentBlock::text(format!(
+                        "downscaled to max_side={} to fit the {} MB image budget",
+                        max_side.unwrap_or_default(),
+                        SCREENSHOT_BUDGET_BYTES / 1_000_000
+                    )));
+                }
+                CallToolResult::success(content)
             }
-            Ok(_) => CallToolResult::error(vec![Content::text(
+            Ok(_) => CallToolResult::error(vec![ContentBlock::text(
                 "screenshot returned empty data — inspect phone_status device_state, \
                  screen_state, hint, setup_blocked_on, setup_phase, and setup_message",
             )]),
             Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("screenshot failed: {e:#}"))])
+                CallToolResult::error(vec![ContentBlock::text(format!("screenshot failed: {e:#}"))])
             }
         }
     }
 
     // -----------------------------------------------------------------------
-    // phone_tap
+    // phone_ocr
     // -----------------------------------------------------------------------
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = true),
+        description = "Read visible text using local Vision OCR without requesting the accessibility tree. Returns normalized coordinates, no image. Never infer action success from text alone."
+    )]
+    async fn phone_ocr(&self) -> CallToolResult {
+        match self.daemon.ocr().await {
+            Ok(response) if response.ok() && response.json.as_ref().is_some_and(|v| v["rows"].is_array()) => {
+                let value = response.json.unwrap();
+                CallToolResult::success(vec![ContentBlock::text(value.to_string())])
+            }
+            Ok(response) if response.ok() => CallToolResult::error(vec![ContentBlock::text("OCR reply missing rows")]),
+            Ok(response) => daemon_read_result(&response),
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("OCR unavailable: {error:#}"))]),
+        }
+    }
+
+    async fn vision_after_ax_failure(&self, reason: &str) -> Option<CallToolResult> {
+        let status = self.daemon.status().await.ok()?;
+        if status.drivable != Some(true) || status.locked == Some(true)
+            || status.released == Some(true) || status.reconnecting == Some(true)
+            || status.setup_blocked_on.as_deref().is_some_and(|s| !s.is_empty())
+            || status.owner.as_deref().is_some_and(|o| !o.is_empty() && o != self.daemon.owner())
+            || ["human_active","human_handoff","ended_on_phone","runner_parked"].iter().any(|k| status.extra.get(*k).is_some_and(|v| v == true))
+            || status.extra.get("screen_private_secs").and_then(serde_json::Value::as_u64).unwrap_or(0) > 0
+        { return None; }
+        let response = self.daemon.ocr().await.ok()?;
+        if !response.ok() { return None; }
+        let value = response.json?;
+        let rows = value["rows"].as_array()?;
+        if rows.is_empty() || value["source"] != "vision" { return None; }
+        let body = serde_json::json!({
+            "ok":true, "source":"vision", "ax_error":reason, "complete":false,
+            "elements":[], "ocr":value,
+            "hint":"OCR only. Verify the foreground before acting. No native references or proof of absence."
+        });
+        let mut result = CallToolResult::success(vec![ContentBlock::text(body.to_string())]);
+        result.structured_content = Some(body);
+        Some(result)
+    }
+
+    #[tool(
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true),
+        description = "Tap one exact OCR line after two fresh matching reads. Prefer phone_tap_label for accessible controls. Requires authorization for the actual effect. Refuses ambiguity, movement and partial reads. Never replay an unknown delivery."
+    )]
+    async fn phone_tap_text(&self, Parameters(p): Parameters<TapTextParams>) -> CallToolResult {
+        if p.text.trim().is_empty() || p.text.chars().count() > 200 {
+            return not_sent_result("invalid_text", "Expected 1 to 200 visible characters. No tap sent.".into());
+        }
+        let mut previous: Option<(f64, f64, u64, u64)> = None;
+        for _ in 0..2 {
+            let point = self.daemon.ocr().await
+                .ok().filter(|r| r.ok()).and_then(|r| r.json)
+                .and_then(|v| ocr_tap_point(&v, &p.text));
+            let Some((x,y,w,h)) = point else {
+                return not_sent_result("ocr_target_unproven", "Need one high-confidence exact match in a complete OCR read. No tap sent.".into());
+            };
+            if let Some((px,py,pw,ph)) = previous {
+                if (pw,ph) != (w,h) || (px-x).abs()*w as f64 > 3.0 || (py-y).abs()*h as f64 > 3.0 {
+                    return not_sent_result("ocr_target_moved", "The screen or target moved. No tap sent.".into());
+                }
+                return self.phone_tap(Parameters(TapParams {
+                    x, y, observe:p.observe, confirm_checkout:false,
+                })).await;
+            }
+            previous = point;
+        }
+        not_sent_result("ocr_target_unproven", "No tap sent.".into())
+    }
 
     #[tool(
         annotations(
@@ -1682,19 +2124,23 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Tap a pixel target using normalized x,y from 0–1, with (0,0) at top-left. Prefer phone_tap_element \
-        for an accessible control; use phone_screenshot to locate a pixel-only target. Requires \
-        phone_status.drivable=true and current screen evidence: a tap may send, buy, delete or toggle \
-        whatever occupies that point, so authorize its actual effect first. observe defaults on and returns \
-        the settled screen change. Read outcome/retry_safe; if delivery is unknown, inspect the current \
-        state or receipt before considering another tap."
+        description = "Tap normalized x,y when no native label or element identifies the target. Verify the screen first. Observe defaults on. Never retry uncertain delivery."
     )]
     async fn phone_tap(
         &self,
-        Parameters(TapParams { x, y, observe }): Parameters<TapParams>,
+        Parameters(TapParams { x, y, observe, confirm_checkout }): Parameters<TapParams>,
     ) -> CallToolResult {
         let guard = self.progress_guard(&crate::hints::Action::TapPoint { x, y });
-        let result = send_input_observed(&self.daemon, &InputMsg::Tap { x, y }, observe).await;
+        let result = if confirm_checkout {
+            let observe = observe.unwrap_or(true);
+            let action = serde_json::json!({"type":"tap","x":x,"y":y,"confirm_checkout":true});
+            match self.daemon.input_value_observed(&action, observe).await {
+                Ok(response) => daemon_action_result(&response, observe, "ok"),
+                Err(error) => unknown_action_result("transport_error", format!("tap failed: {error:#}")),
+            }
+        } else {
+            send_input_observed(&self.daemon, &InputMsg::Tap { x, y }, observe).await
+        };
         self.note_progress(guard, result)
     }
 
@@ -1709,13 +2155,7 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Move the current viewport with one device-side swipe; use phone_scroll_find to locate a known label, \
-        or phone_collect_list to read multiple pages. x,y are a normalized anchor in the intended scrollable \
-        region. Avoid text fields, sliders and screen edges: a misplaced gesture can edit a control or \
-        navigate away. Positive dy reveals content below, negative above; dx reveals right/left. Travel is \
-        1.5 times each delta in points, clamped to 15–75% of that screen dimension. Requires \
-        phone_status.drivable=true. observe defaults on and returns the settled screen change; inspect it \
-        before repeating a swipe."
+        description = "Scroll one viewport at normalized x,y by dx,dy in points. Use phone_scroll_find to find a label or phone_collect_list for several pages. Verify the result."
     )]
     async fn phone_scroll(
         &self,
@@ -1738,14 +2178,7 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Insert literal Unicode text into the currently focused iPhone field. Use phone_tap_element to focus \
-        the intended field first; use phone_key for a navigation or editing key. Requires \
-        phone_status.drivable=true. Text can replace a selection or reach the wrong field if focus changed. \
-        Long text is chunked. Optional budget_ms (6000..15000) can stop at a safe boundary; continue only \
-        with the returned continue_token, without text/clear/budget_ms. Tokens are single-use and scoped \
-        to the original field, owner, privacy, lifecycle and session. Unknown outcomes never issue a token. \
-        On partial failure inspect characters_confirmed and remaining_text; never resend the whole value blindly. observe defaults on and returns the settled screen change. Verify \
-        the resulting field before submitting; an unknown outcome is not evidence that nothing was typed."
+        description = "Type into a verified focused field. Newlines may send. For redraws paste=true replaces the local clipboard once with non-sensitive text. Never replay partial or uncertain delivery. Resume bounded typing only with its continue_token."
     )]
     async fn phone_type(&self, Parameters(params): Parameters<TypeParams>) -> CallToolResult {
         let action = match params.action() {
@@ -1755,6 +2188,18 @@ impl PhoneHandler {
         self.progress_reset();
         let observe = params.observe.unwrap_or(true);
         match self.daemon.input_value_observed(&action, observe).await {
+            Ok(response) if params.paste && response.confirms_action() => {
+                let mut result = daemon_action_result(&response, observe, "ok");
+                if let Some(receipt) = response.json.as_ref().and_then(|v| v.get("verification")) {
+                    if receipt["verified"] == true && receipt["reason"] == "pasted_value" {
+                        let summary = format!("paste verified on {} field; application commit unverified",
+                            if receipt["redrawn"] == true { "redrawn" } else { "original" });
+                        if !observe { result.content.clear(); }
+                        result.content.push(ContentBlock::text(summary));
+                    }
+                }
+                result
+            }
             Ok(response) => daemon_action_result(&response, observe, "ok"),
             Err(error) => unknown_action_result("transport_error", format!("the call failed: {error:#}.")),
         }
@@ -1771,12 +2216,7 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Press a navigation or editing key in the foreground app, acting on its current focus. Use phone_type \
-        for literal text and phone_tap_element to focus a field first. Check phone_status.drivable and the \
-        focused control: delete/backspace can erase content, and return/enter may submit or send it. The \
-        schema lists accepted names; unsupported names fail before input is sent. observe defaults on and \
-        returns the settled screen change. On an unknown outcome, inspect the screen before another key; \
-        repeating a key can change or submit content twice."
+        description = "Press one key in the focused field. Return may send and delete may erase. Verify focus first. For literal text use phone_type. Never replay uncertain input."
     )]
     async fn phone_key(
         &self,
@@ -1789,7 +2229,7 @@ impl PhoneHandler {
             | "down" | "left" | "right" => {
                 send_input_observed(&self.daemon, &InputMsg::Key { name }, observe).await
             }
-            _ => CallToolResult::error(vec![Content::text(format!(
+            _ => CallToolResult::error(vec![ContentBlock::text(format!(
                 "unsupported key '{name}'; supported: return/enter, escape, space, tab, \
                  delete/backspace, up, down, left, right"
             ))]),
@@ -1807,16 +2247,11 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Use Home (home), Spotlight (spotlight), physical volume buttons (volume_up, volume_down), or request a system screenshot in Photos (save_screenshot). \
-        Volume acknowledgement confirms only a button request, not the volume level; Simulator and older Runners without ipu:volumeButtons refuse before dispatch. \
-        save_screenshot is a mutation, unlike phone_screenshot which only returns image bytes. Its receipt means requested, not saved_verified, and requires ipu:systemCaptureRequest. \
-        If iOS opens a screenshot preview, inspect the system UI and choose Done/Save to Photos for that existing image; never take another screenshot to complete its save. \
-        Check Photos or its picker before claiming it saved. Never replay an uncertain capture or volume request. \
-        Navigation leaves the current app or changes its visible state. Use phone_key for field keys, or \
-        phone_run_steps with launch_app for a specific app. Requires phone_status.drivable=true. Names are \
-        trimmed and case-insensitive. switcher and other names fail before input is sent; the runner cannot \
-        synthesize the App Switcher gesture. observe defaults on and returns the settled screen change. \
-        Verify it before another action; repeating system navigation may lose the current context."
+        description = "Run home, spotlight, or lock. A person must unlock a passcode-protected phone after lock. \
+        switcher opens App Switcher via an ESP32/Android hardware bridge. Without one, needs_hardware_bridge is returned before input. \
+        volume_up/volume_down require a physical phone and acknowledge the request only. save_screenshot requests a Photos capture. \
+        If iOS shows a preview, choose Done/Save and check Photos. Never replay an uncertain capture or volume press. \
+        Unknown names fail before input. Use phone_key for field keys."
     )]
     async fn phone_shortcut(
         &self,
@@ -1825,16 +2260,11 @@ impl PhoneHandler {
         self.progress_reset();
         let name = name.trim().to_ascii_lowercase();
         match name.as_str() {
-            "home" | "spotlight" | "save_screenshot" | "volume_up" | "volume_down" => {
+            "home" | "spotlight" | "lock" | "switcher" | "save_screenshot" | "volume_up" | "volume_down" => {
                 send_input_observed(&self.daemon, &InputMsg::Shortcut { name }, observe).await
             }
-            "switcher" => CallToolResult::error(vec![Content::text(
-                "unsupported shortcut 'switcher': the device runner cannot open \
-                 the iOS App Switcher; use home, spotlight, or launch an app by a \
-                 supported device action instead",
-            )]),
-            _ => CallToolResult::error(vec![Content::text(format!(
-                "unsupported shortcut '{name}'; supported: home, spotlight, save_screenshot, volume_up, volume_down"
+            _ => CallToolResult::error(vec![ContentBlock::text(format!(
+                "unsupported shortcut '{name}'; supported: home, spotlight, lock, switcher, save_screenshot, volume_up, volume_down"
             ))]),
         }
     }
@@ -1850,19 +2280,7 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "THE DEFAULT WAY TO ACT: run a sequence of actions in ONE call and get the \
-        screen it ended on back in the same reply (observe, on by default) — one turn instead of one \
-        per tap. The daemon validates the whole \
-        sequence first, holds one control lock, and stops at the first failure. Use it as soon as a \
-        segment is understood; keep single-action tools for exploring an unknown screen. Step kinds: \
-        launch_app, open_url, tap_locator, tap_label, tap, type, key, shortcut, scroll, swipe, drag, \
-        longpress, multi_longpress (2–5 explicit normalized points held simultaneously), back, alert (system alerts; taps on them do not act), picker, perform (toggle a \
-        switch, adjust a slider: element+snapshot from phone_elements), wait_for, pause. Drag points can dwell at an edge while keeping one finger down. Guard every \
-        screen change with wait_for; never batch an irreversible step you have not verified. These \
-        step objects are exactly a saved flow's `steps` — when the response carries \
-        `flow_suggestion`, ask the user whether to keep the task as a flow (phone_flow_draft). \
-        The result names completed/applied counts and the failed step; retry_safe=false means \
-        DO NOT replay."
+        description = "Batch up to 24 steps, stop on first failure. Observe the end screen by default. Guard changes with wait_for. Never batch an unverified irreversible action or replay partial or uncertain steps."
     )]
     async fn phone_run_steps(
         &self,
@@ -1871,11 +2289,44 @@ impl PhoneHandler {
         self.progress_reset();
         let mut request = match phone_steps_request(steps) {
             Ok(request) => request,
-            Err(error) => return CallToolResult::error(vec![Content::text(error)]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
+        // An older daemon ignores refuse_secure and would type into a password
+        // field, so a batch with set_value needs one that advertises it.
+        if batch_has_set_value(&request) {
+            match self.daemon.capabilities().await {
+                Ok(response) if response.json.as_ref().is_some_and(refuses_secure_set_value) => {}
+                Ok(response) if response.status.is_success() => {
+                    return not_sent_result("set_value_unsupported", SET_VALUE_UNSUPPORTED.to_string());
+                }
+                Ok(response) => {
+                    return not_sent_result("capabilities_unavailable", format!(
+                        "capabilities_unavailable: GET /agent/capabilities answered HTTP {} ({}), so the batch with set_value was not sent; retry once the daemon answers",
+                        response.status.as_u16(), response.preview()));
+                }
+                Err(error) => {
+                    return not_sent_result("capabilities_unavailable", format!(
+                        "capabilities_unavailable: GET /agent/capabilities failed ({error:#}), so the batch with set_value was not sent; retry once the daemon answers"));
+                }
+            }
+        }
+        let ends_with_lock = request["steps"]
+            .as_array()
+            .and_then(|steps| {
+                steps
+                    .iter()
+                    .rev()
+                    .find(|step| step.get("kind").and_then(|k| k.as_str()) != Some("pause"))
+            })
+            .is_some_and(|step| {
+                step.get("kind").and_then(|k| k.as_str()) == Some("action")
+                    && step["action"]["type"].as_str() == Some("shortcut")
+                    && step["action"]["name"].as_str() == Some("lock")
+            });
         // Observing by default: a batch is how an agent advances, and the
-        // screen it ends on is what the agent decides from next.
-        if observe.unwrap_or(true) {
+        // screen it ends on is what the agent decides from next. Skip implicit
+        // observation when the batch ends by locking the screen.
+        if observe.unwrap_or(!ends_with_lock) {
             request["observe"] = serde_json::json!(true);
         }
         // The batch entry point answers with the same structured result the
@@ -1909,7 +2360,7 @@ impl PhoneHandler {
                 })
                 .unwrap_or(body);
             return with_structure(
-                CallToolResult::success(vec![Content::text(text)]),
+                CallToolResult::success(vec![ContentBlock::text(text)]),
                 &response,
             );
         }
@@ -1927,8 +2378,12 @@ impl PhoneHandler {
                     crate::compact::label_action_steps(&mut json, &request);
                     crate::compact::failed_batch(&json)
                 })
-                .unwrap_or(body);
-            return with_structure(CallToolResult::error(vec![Content::text(text)]), &response);
+                // The legacy auth body is plain text; keep its normalized
+                // refusal visible even when structured output is disabled.
+                .unwrap_or_else(|| if response.error_code() == Some("auth_rate_limited") {
+                    response.failure_summary()
+                } else { body });
+            return with_structure(CallToolResult::error(vec![ContentBlock::text(text)]), &response);
         }
 
         // Neither a confirmation nor a refusal: the request was answered, but
@@ -1951,39 +2406,36 @@ impl PhoneHandler {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "Read the phone's status without taking control. `owner` names the \
-        session currently driving the phone (this session presents IPHONE_USE_OWNER, \
-        else mcp-<pid>); if it is someone else, do not drive the phone — control calls \
-        will be refused with phone_owned. The JSON preserves \
-        backend, target_configured, managed_runner, managed_runner_pending, recovery_owner, \
-        device_state, screen_state, runner, runner_actionable, locked, drivable, released, \
-        hint, next_step, recovery, setup_blocked_on, setup_phase, and setup_message. Gate actions on drivable=true. \
-        If target_configured=false and recovery_owner=unconfigured, phone_instances is only installed instances: inspect \
-        xcrun devicectl list devices and run iphone-use doctor on the daemon host; ask which \
-        phone if ambiguous, then IPU_RUNNER_UDID=<UDID> iphone-use setup for the confirmed \
-        target only when the task authorizes it. Preserve --instance for named instances. \
-        `lock_readiness` says whether the phone locks on its own when idle (passcode_protected, \
-        auto_lock_secs, keep_awake, verdict, hint): will_lock_needs_person means a person must \
-        unlock it after a pause; tell the owner the hint instead of retrying. \
-        For trust, distinguish Trust This Computer pairing from developer-certificate approval \
-        under iPhone Settings > General > VPN & Device Management; use setup_message evidence. \
-        A separate passcode/automation prompt may appear later. \
-        needs_passcode_on_phone records a possible authorization requirement, not a confirmed visible prompt. \
-        Relay next_step; never request a passcode, pause screenshots/elements during sensitive input, \
-        and check status after the person finishes. Do not loop reconnect. \
-        `keep_runner_alive` (non-null) means idle release keeps the runner up because its next \
-        start would need a person. \
-        For status/health checks, report the state and stop. Idle release \
-        is intentional: reconnect (phone_reconnect, once) only when a current \
-        user-requested task needs the phone, recovery_owner=daemon, and no blocker or \
-        reconnect is in progress; then poll until drivable=true."
+        description = "Read ownership, drivable, released, setup_phase and blockers. Use fields to limit output. Respect another owner or human handoff. Only drive when ready. Pause reads during passcode entry, never ask for the code."
     )]
-    async fn phone_status(&self) -> CallToolResult {
+    async fn phone_status(
+        &self,
+        Parameters(StatusFields { fields, wait_secs }): Parameters<StatusFields>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> CallToolResult {
+        if fields.as_ref().is_some_and(|keys| keys.is_empty() || keys.len() > 32 ||
+            keys.iter().any(|key| key.is_empty() || key.len() > 80)) {
+            return CallToolResult::error(vec![ContentBlock::text("fields needs 1 to 32 nonempty field names")]);
+        }
+        if let Some(secs) = wait_secs.filter(|s| *s > 0) {
+            if secs > RECONNECT_MAX_WAIT_SECS {
+                return CallToolResult::error(vec![ContentBlock::text("wait_secs must be between 0 and 300")]);
+            }
+            let wait = self.wait_until_drivable(tokio::time::Instant::now(),
+                std::time::Duration::from_secs(secs), Some(&context)).await;
+            let mut summary = wait.json;
+            if let Some(obj) = summary.as_object_mut() { obj.remove("status"); }
+            let mut body = status_fields(serde_json::json!(wait.status), fields.as_deref());
+            if !body.is_object() { body = serde_json::json!({}); }
+            body["wait"] = summary;
+            if wait.outcome != "drivable" { body["drivable"] = false.into(); }
+            return CallToolResult::success(vec![ContentBlock::text(body.to_string())]);
+        }
         match self.daemon.status().await {
             Ok(s) => {
                 // Health checks stay read-only by default. Pre-warming a
                 // released phone is an explicit opt-in.
-                if s.released == Some(true)
+                if !observer() && s.released == Some(true)
                     && std::env::var("IPHONE_USE_MCP_PREWARM").is_ok_and(|v| v.trim() == "1")
                 {
                     let daemon = self.daemon.clone();
@@ -1991,11 +2443,10 @@ impl PhoneHandler {
                         let _ = daemon.prewarm("status").await;
                     });
                 }
-                let json =
-                    serde_json::to_string(&s).unwrap_or_else(|_| r#"{"ok":true}"#.to_string());
-                CallToolResult::success(vec![Content::text(json)])
+                let json = status_fields(serde_json::json!(s), fields.as_deref()).to_string();
+                CallToolResult::success(vec![ContentBlock::text(json)])
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("status failed: {e:#}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("status failed: {e:#}"))]),
         }
     }
 
@@ -2021,7 +2472,7 @@ impl PhoneHandler {
             }
             Err(e) => format!("panel opened; status failed: {e:#}"),
         };
-        crate::screen::with_panel_session(CallToolResult::success(vec![Content::text(text)]))
+        crate::screen::with_panel_session(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 
     #[tool(
@@ -2062,7 +2513,12 @@ impl PhoneHandler {
 
     #[tool(
         annotations(read_only_hint=true,open_world_hint=true),
-        description="Read one current element's AX value without tapping, focusing, waking or taking an owner lease. Give exactly one identifier or exact label from a fresh screen, optionally kind; ambiguity refuses. Use this when phone_elements marks value_truncated or the task needs full field text. Returns one bounded value in text with source/completeness metadata; complete means the AX attribute was not cut by this API, not that the app exposes its full document. A smaller max_utf16 returns truncated:true. Secure fields refuse; old runners without ipu:valueRead refuse rather than promote a preview. Owner/privacy changes withhold the value."
+        description="Read one element's AX value without tapping, focusing, waking or a lease. Give exactly one \
+        element+snapshot, or identifier/exact label (optionally kind); stale or ambiguous targets refuse. Use when \
+        phone_elements marks value_truncated or the task needs the full field text. Returns one \
+        bounded value with source/completeness; complete means this API did not cut it, not that the \
+        app exposes its whole document. A smaller max_utf16 gives truncated:true. Secure fields and \
+        runners without ipu:valueRead refuse."
     )]
     async fn phone_read_value(&self, Parameters(params): Parameters<ReadValueParams>) -> CallToolResult {
         let limit = params.max_utf16.unwrap_or(8192);
@@ -2074,18 +2530,18 @@ impl PhoneHandler {
                     // Hosts may show only structuredContent when it exists.
                     // A content-only result keeps the full value visible once
                     // in every output mode, without a competing metadata copy.
-                    return CallToolResult::success(vec![Content::text(body.to_string())]);
+                    return CallToolResult::success(vec![ContentBlock::text(body.to_string())]);
                 }
                 if let Some(body) = response.json.as_ref().filter(|body| body["ok"] == false) {
                     let mut safe = body.clone();
                     if let Some(object) = safe.as_object_mut() { object.remove("value"); }
-                    let mut result = CallToolResult::error(vec![Content::text(safe.to_string())]);
+                    let mut result = CallToolResult::error(vec![ContentBlock::text(safe.to_string())]);
                     result.structured_content = Some(safe);
                     return result;
                 }
-                CallToolResult::error(vec![Content::text("full value contract unavailable; no preview was promoted to a complete value")])
+                CallToolResult::error(vec![ContentBlock::text("full value contract unavailable; no preview was promoted to a complete value")])
             }
-            Err(_) => CallToolResult::error(vec![Content::text("value read failed; no input was sent and no preview was promoted to a complete value")]),
+            Err(_) => CallToolResult::error(vec![ContentBlock::text("value read failed; no input was sent and no preview was promoted to a complete value")]),
         }
     }
 
@@ -2099,31 +2555,14 @@ impl PhoneHandler {
     )]
     async fn phone_subtree(&self, Parameters(params): Parameters<SubtreeParams>) -> CallToolResult {
         match self.daemon.subtree(&params.snapshot, params.element, params.max_depth.unwrap_or(8), params.max_nodes.unwrap_or(500)).await {
-            Ok(body) => CallToolResult::success(vec![Content::text(body)]),
-            Err(error) => CallToolResult::error(vec![Content::text(format!("subtree read failed: {error:#}"))]),
+            Ok(body) => CallToolResult::success(vec![ContentBlock::text(body)]),
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("subtree read failed: {error:#}"))]),
         }
     }
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = true),
-        description = "The current screen as text — use this instead of screenshots (an order \
-        of magnitude cheaper). Rows carry kind, label, identifier, value, rect and state, plus a \
-        `snapshot` token for phone_tap_element; indexes and snapshot tokens are valid for this read \
-        only. `query` keeps only rows containing that text (label, identifier, value, placeholder) \
-        and `limit` caps the rows. `selector` ANDs exact kind/identifier/name/label/value/enabled \
-        fields and case-sensitive label_contains; optional selector.index (integer0..199) selects one match after scope/query and before limit, retaining the original snapshot row index. Unknown earlier candidates or incomplete tree scope refuse the ordinal. name matches a non-empty identifier, otherwise the label; value_present checks whether the snapshot supplies a string value \
-        (including empty/truncated); false means omitted/null on non-secure rows, not a complete AX null; protected SecureTextField rows match neither boolean. It filters AX rows, not OCR. Queries preserve \
-        each row's index and the snapshot, so taps still \
-        work. Screen text shows at most 200 rows and 32 KiB of row text; an omission notice \
-        means a partial view, not absence or list completion. Narrow with query when needed. \
-        include_hidden=true expands off-screen/not-drawn rows instead of summarizing five labels; \
-        these rows are marked hidden and must be scrolled into view before acting. \
-        On the first read in a newly entered app a `registry` block lists saved flows for \
-        it: if one does the task, phone_flow_run it instead of tapping step by step. An `alert` \
-        block means a system alert is up: answer it with an `alert` step, taps on alerts do not act. \
-        ocr=auto adds text read from pixels when the tree has no interactive rows (games, \
-        canvases), ocr=force always; such rows have no element, tap their x/y with phone_tap. \
-        value_truncated marks an incomplete preview; use phone_read_value for the bounded full AX value. Requires phone_status drivable=true."
+        description = "Read AX rows with snapshot indexes. Bounded reads are partial and diagnostic only. For a full read use ocr=auto to try Vision once on AX failure. OCR has no native refs. Verify foreground. Never infer absence from partial results."
     )]
     async fn phone_elements(
         &self,
@@ -2132,24 +2571,30 @@ impl PhoneHandler {
             selector,
             limit,
             ocr,
-            include_hidden,
+            include_hidden, scope, since, read_mode, max_depth, max_nodes,
         }): Parameters<ElementsParams>,
     ) -> CallToolResult {
+        let options=iu_core::element_read::Options {scope,since,read_mode,max_depth,max_nodes};
+        if let Err(hint)=options.validate() {return CallToolResult::error(vec![ContentBlock::text(format!("{hint}; no read was sent"))]);}
+        if selector.is_some() && options.since.is_some() {return CallToolResult::error(vec![ContentBlock::text("selector requires a fresh read without since; no read was sent")]);}
         let ocr = match crate::device::ocr_param(ocr.as_deref()) {
             Ok(ocr) => ocr,
-            Err(error) => return CallToolResult::error(vec![Content::text(error)]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
+        if options.read_mode.as_deref()==Some("bounded") && ocr.is_some() {
+            return CallToolResult::error(vec![ContentBlock::text("bounded mode is text-only; omit ocr and request a screenshot separately when needed; no read was sent")]);
+        }
         if let Some(selector) = &selector {
             if let Err(hint) = selector.validate() {
-                return CallToolResult::error(vec![Content::text(format!("invalid selector: {hint}; nothing was sent to the daemon"))]);
+                return CallToolResult::error(vec![ContentBlock::text(format!("invalid selector: {hint}; nothing was sent to the daemon"))]);
             }
         }
         // A narrowed read is not the whole screen: it must not become the
         // no-progress tracker's baseline.
-        let narrowed = query.as_deref().is_some_and(|q| !q.trim().is_empty()) || limit.is_some() || selector.is_some();
+        let narrowed = query.as_deref().is_some_and(|q| !q.trim().is_empty()) || limit.is_some() || selector.is_some() || options.scope.is_some() || options.since.is_some() || options.read_mode.as_deref()==Some("bounded");
         match self
             .daemon
-            .elements_with_selector(query.as_deref(), limit, ocr, selector.as_ref())
+            .elements_with_options(query.as_deref(), limit, ocr, selector.as_ref(), &options)
             .await
         {
             // The daemon adds `registry` on the first read in a newly
@@ -2159,6 +2604,7 @@ impl PhoneHandler {
                 // One line per row for the model; the JSON rides along as
                 // structured content for programs.
                 let mut parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+                if let Some(json) = parsed.as_mut() { crate::compact::add_normalized_bounds(json); }
                 // The daemon decided (image=auto): an image only when the tree
                 // is unusable, fresh and within the response budget. Lift it
                 // out once as image content; the text and the structured copy
@@ -2185,12 +2631,12 @@ impl PhoneHandler {
                     text.push_str(&ocr);
                 }
                 if let Ok(mut tracker) = self.progress.lock() {
-                    tracker.note_screen(parsed.as_ref().filter(|_| !narrowed));
+                    tracker.note_screen(parsed.as_ref().filter(|v| !narrowed && v["partial"] != true));
                 }
-                let mut content = vec![Content::text(text)];
+                let mut content = vec![ContentBlock::text(text)];
                 if let Some(json) = parsed.as_ref() {
                     if let (Some(png), Some(image)) = (png, json.get("image")) {
-                        content.push(Content::text(format!(
+                        content.push(ContentBlock::text(format!(
                             "image: the daemon's auto image policy attached a screenshot — \
                              source {}, requested at {} and received at {} (ms), after this \
                              snapshot was read, not the same instant{}.",
@@ -2203,14 +2649,14 @@ impl PhoneHandler {
                                 ""
                             },
                         )));
-                        content.push(Content::image(png, "image/png"));
+                        content.push(ContentBlock::image(png, "image/png"));
                     } else if json.get("image_omitted").is_some() {
-                        content.push(Content::text(
+                        content.push(ContentBlock::text(
                             "image_omitted: the screenshot would not fit the response budget; \
                              the text above is complete.",
                         ));
                     } else if json.get("image_unavailable").is_some() {
-                        content.push(Content::text(
+                        content.push(ContentBlock::text(
                             "image_unavailable: the auto image policy requested a screenshot \
                              but the capture failed; the text above is still usable.",
                         ));
@@ -2223,18 +2669,31 @@ impl PhoneHandler {
             Err(e) => {
                 self.progress_reset();
                 if let Some(error)=e.downcast_ref::<crate::client::DaemonHttpError>() {
+                    // Never broaden a scoped/filtered read, use a hidden tool,
+                    // or turn OCR into a native snapshot or an action receipt.
+                    if ocr.is_some() && !narrowed && !include_hidden && self.profile.refusal("phone_ocr").is_none() {
+                        if let Some(reason) = ocr_fallback_error(error) {
+                            if let Some(result) = self.vision_after_ax_failure(reason).await {
+                                return result;
+                            }
+                        }
+                    }
                     if error.status==reqwest::StatusCode::CONFLICT {
                         if let Ok(body)=serde_json::from_str::<serde_json::Value>(&error.body) {
-                            if body.get("error").and_then(serde_json::Value::as_str)==Some("ordinal_unproven") {
-                                let mut result=CallToolResult::error(vec![Content::text(body.to_string())]);
+                            if matches!(body.get("error").and_then(serde_json::Value::as_str), Some("ordinal_unproven" | "foreground_unproven" | "container_ambiguous" | "container_unproven")) {
+                                let mut body = body;
+                                if body["error"] == "foreground_unproven" && body.get("blocked_by").is_none() && body["foreground_check"] != "system_auth_prompt" {
+                                    body["fallback"] = serde_json::json!("Check phone_status and verify the foreground. When permitted, use phone_ocr or phone_screenshot(inline:false).");
+                                }
+                                let mut result=CallToolResult::error(vec![ContentBlock::text(body.to_string())]);
                                 result.structured_content=Some(body);
                                 return result;
                             }
                         }
                     }
                 }
-                CallToolResult::error(vec![Content::text(format!(
-                    "elements failed: {e:#}. Call phone_status and follow its `hint`; do not retry \
+                CallToolResult::error(vec![ContentBlock::text(format!(
+                    "elements failed: {e:#}. Check phone_status first. For a canvas without a tree, try phone_ocr or phone_screenshot(inline:false) when permitted. Do not retry \
                      in a loop."
                 ))])
             }
@@ -2371,55 +2830,56 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Start/restart on-device automation for the configured phone. \
-        This occupies the phone and may require the operator to unlock it. \
-        Use only to continue a current user-requested phone operation or screen/UI \
-        read that cannot proceed; never reconnect for initialization, status/health \
-        checks, a completed task, or to keep the phone ready. Idle release is intentional. \
-        Require phone_status released/offline and recovery_owner=daemon; inspect \
-        hint/setup_blocked_on first. Do not reconnect while releasing/reconnecting \
-        or a blocker remains. Once these conditions are met, call once, \
-        then wait for the outcome: pass wait_secs (e.g. 180) to block until drivable=true, \
-        a blocker (setup_blocked_on), or the timeout, instead of polling phone_status; \
-        `wait.outcome` is drivable, blocked, retrying, stopped or timeout; retrying means the \
-        supervisor will retry the blocker on its own within a minute, after the wait \
-        (wait.status.setup_retry.next_in_secs) — check phone_status after that before asking a \
-        person to act. A retry further out than a minute, or a blocker that held across one \
-        retry, is blocked. While it is reconnecting, report \
-        setup_phase/setup_message and obey setup_blocked_on. This tool \
-        never accepts a UDID and cannot switch devices. \
-        An externally managed runner returns an operator-owned recovery error."
+        description = "Reconnect a released phone for an authorized task only. wait_secs includes transition and polling. Reports elapsed_ms and observed_phases. Check blockers before retrying. Never request the passcode or reconnect for health checks."
     )]
     async fn phone_reconnect(
         &self,
         Parameters(params): Parameters<ReconnectParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> CallToolResult {
+        self.reconnect_wait(params, Some(&context)).await
+    }
+
+    async fn reconnect_wait(&self, params: ReconnectParams, context: Option<&McpContext>) -> CallToolResult {
         self.progress_reset();
         let wait_secs = match params.wait_secs {
             None | Some(0) => None,
             Some(secs) if secs > RECONNECT_MAX_WAIT_SECS => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "wait_secs must be between 1 and {RECONNECT_MAX_WAIT_SECS}; nothing was sent"
                 ))]);
             }
             Some(secs) => Some(secs),
         };
-        let body = match self.daemon.reconnect().await {
+        let start = tokio::time::Instant::now();
+        let budget = wait_secs.map(std::time::Duration::from_secs);
+        if budget.is_some() { report_reconnect(context, start.elapsed(), "requesting").await; }
+        let transition = match budget {
+            Some(total) => match tokio::time::timeout_at(start + total, self.daemon.reconnect()).await {
+                Ok(result) => result,
+                Err(_) => return CallToolResult::error(vec![ContentBlock::text(
+                    serde_json::json!({"reconnect":"unconfirmed","wait":{"outcome":"timeout"},
+                        "hint":"Transition may still be running. Check phone_status before retrying. Do not send input until drivable."}).to_string()
+                )]),
+            },
+            None => self.daemon.reconnect().await,
+        };
+        let body = match transition {
             Ok(body) => body,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "reconnect failed: {e:#}"
                 ))])
             }
         };
-        let Some(wait_secs) = wait_secs else {
-            return CallToolResult::success(vec![Content::text(body)]);
+        let Some(total) = budget else {
+            return CallToolResult::success(vec![ContentBlock::text(body)]);
         };
-        let wait = self.wait_until_drivable(std::time::Duration::from_secs(wait_secs)).await;
+        let wait = self.wait_until_drivable(start, total, context).await;
         let reconnect = serde_json::from_str::<serde_json::Value>(&body)
             .unwrap_or(serde_json::Value::String(body));
         let text = serde_json::json!({"reconnect": reconnect, "wait": wait.json}).to_string();
-        CallToolResult::success(vec![Content::text(text)])
+        CallToolResult::success(vec![ContentBlock::text(text)])
     }
 
     #[tool(
@@ -2446,8 +2906,8 @@ impl PhoneHandler {
             .run_start_with_trace(&params.run_id, params.complete_trace.unwrap_or(false), params.trace)
             .await
         {
-            Ok(body) => CallToolResult::success(vec![Content::text(body)]),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("run start failed: {e:#}"))]),
+            Ok(body) => CallToolResult::success(vec![ContentBlock::text(body)]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("run start failed: {e:#}"))]),
         }
     }
 
@@ -2457,8 +2917,8 @@ impl PhoneHandler {
     )]
     async fn phone_run_trace(&self, Parameters(params): Parameters<RunTraceParams>) -> CallToolResult {
         match self.daemon.action_trace(&params.run_id).await {
-            Ok(body) => CallToolResult::success(vec![Content::text(body)]),
-            Err(error) => CallToolResult::error(vec![Content::text(format!("trace read failed: {error:#}"))]),
+            Ok(body) => CallToolResult::success(vec![ContentBlock::text(body)]),
+            Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("trace read failed: {error:#}"))]),
         }
     }
 
@@ -2479,8 +2939,8 @@ impl PhoneHandler {
     async fn phone_run_end(&self, Parameters(params): Parameters<RunEndParams>) -> CallToolResult {
         self.progress_reset();
         match self.daemon.run_end(&params.run_id, params.turn_ids).await {
-            Ok(body) => CallToolResult::success(vec![Content::text(body)]),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("run end failed: {e:#}"))]),
+            Ok(body) => CallToolResult::success(vec![ContentBlock::text(body)]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("run end failed: {e:#}"))]),
         }
     }
 
@@ -2491,23 +2951,13 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Read a scrolling list across pages in ONE call instead of scroll + read \
-        turns: reads the rows of one kind (default Cell) on screen, swipes one page, reads \
-        again, and stops when the exposed page repeats (duplicate_page), end_label is on screen, \
-        or max_pages (default 6, max 10) is \
-        reached. Rows are deduplicated on (kind, identifier, label, value): different exposed \
-        identifiers preserve identical-looking rows. Absent or reused identifiers with identical \
-        content may still collapse, so reconcile counts the user cares about. `complete` is true ONLY when \
-        end_label was seen (complete_scope=end_label_visibility); business_complete is always false. \
-        duplicate_page is not proof the list ended. Changed pages continue even with no new deduplicated rows. Only \
-        what the accessibility tree exposes is collected. It swipes the live list, so the \
-        screen is left where the last page was; `snapshot` is that last page. \
-        Optional `snapshot` (from a read of the target app; never filled in for you): a known \
-        foreground app mismatch refuses before any swipe (app_changed; setup may already have affected the device). \
-        Results name the app. \
-        Owner/privacy changes stop further reads and scrolling. swipes_confirmed counts Native ACKs, \
-        swipes_uncertain may have reached the device; never replay uncertain scrolling. \
-        Requires phone_status drivable=true."
+        description = "Read a scrolling list across pages in ONE call: reads rows of one kind (default Cell), \
+        swipes a page, repeats until the page repeats (duplicate_page), end_label shows, or \
+        max_pages (default 6, max 10). Rows dedupe on (kind, identifier, label, value): look-alike \
+        rows without identifiers may collapse, so reconcile counts the user cares about. Field order \
+        inside a label can differ between rows: do not parse by position. \
+        complete=true ONLY when end_label was seen; duplicate_page is not proof of the end. Leaves \
+        the screen on the last page. swipes_uncertain: never replay."
     )]
     async fn phone_collect_list(
         &self,
@@ -2528,18 +2978,12 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Find one exact label, swiping at most max_swipes times (default 1, \
-        max 5) when it is not on screen. Stops AT ONCE — no further swipe — when the label \
-        is ambiguous (several on-screen matches: `candidates` with index and frame), covered \
-        by another control, or not drawn. Found: `target` (index, kind, frame) plus a \
-        `snapshot` for phone_tap_element. Not found: on-screen labels containing the text \
-        as `candidates`. No screenshot is taken; absence after the budget is not proof — \
-        look at the screen before swiping further. Optional `snapshot` (from a read of the \
-        target app; never filled in for you): a known foreground app mismatch refuses before \
-        any swipe (app_changed). Setup may already have affected the device. Stops when ownership \
-        or privacy authorization changes and withholds observations. swipes_confirmed counts Native ACKs, \
-        not displacement; swipes_uncertain means no ACK and must not be replayed automatically. Requires \
-        phone_status drivable=true."
+        description = "Find one exact label, swiping at most max_swipes (default 1, max 5) when it is off screen. \
+        Stops at once — no further swipe — when the label is ambiguous (candidates with index and \
+        frame), covered or not drawn. Found: `target` plus a `snapshot` for phone_tap_element; not \
+        found: on-screen labels containing the text as `candidates`. Absence after the budget is not \
+        proof; look before swiping on. Optional `snapshot` from a read of the target app refuses on \
+        app change. swipes_uncertain: never replay."
     )]
     async fn phone_scroll_find(
         &self,
@@ -2560,21 +3004,32 @@ impl PhoneHandler {
             idempotent_hint = true,
             open_world_hint = false,
         ),
-        description = "Keep the phone for a bounded human-in-the-loop pause inside the \
-        current user-requested task (the operator types a PIN, approves a prompt, \
-        fetches a code): the idle watchdog will not release it for `secs` seconds \
-        (0 clears the hold; max 14400). When the person signs in (passcode, Face ID, \
-        a code), pass private=true: the screen is not read or streamed until you clear \
-        the hold; pass private=true again when extending it, since a hold without it \
-        lifts the privacy. Not for initialization, health checks, or \
-        keeping the phone ready; clear it when the step is done. Fails with \
-        device_release_in_progress if the daemon is already releasing, and with \
-        phone_owned if another session holds the phone lease."
+        description = "Keep the phone through a bounded human-in-the-loop pause inside the current task (a PIN, a \
+        prompt, a code): the idle watchdog will not release it for `secs` seconds (0 clears; max \
+        14400). When the person signs in (passcode, Face ID, a code) pass private=true: the screen \
+        is not read or streamed until the hold is cleared; pass private=true again when extending, a \
+        hold without it lifts the privacy. Not for initialization, health checks or keeping the \
+        phone ready; clear it when done."
     )]
     async fn phone_hold(&self, Parameters(params): Parameters<HoldParams>) -> CallToolResult {
         match self.daemon.hold(params.secs, params.private.unwrap_or(false)).await {
-            Ok(body) => CallToolResult::success(vec![Content::text(body)]),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("hold failed: {e:#}"))]),
+            Ok(body) => CallToolResult::success(vec![ContentBlock::text(body)]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("hold failed: {e:#}"))]),
+        }
+    }
+
+    #[tool(
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false),
+        description = "Request control from a live owner without taking over. The owner can yield or decline the exact request_id from phone_status within 60s. Requester can cancel. Sends no input."
+    )]
+    async fn phone_request_control(&self, Parameters(p): Parameters<ControlRequestParams>) -> CallToolResult {
+        let message = serde_json::json!({"action":p.action, "request_id":p.request_id});
+        match self.daemon.owner_message(message).await {
+            Ok(body) => {
+                if p.action == "yield" { self.progress_reset(); }
+                CallToolResult::success(vec![ContentBlock::text(body)])
+            }
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("control request failed: {e:#}"))]),
         }
     }
 
@@ -2585,21 +3040,19 @@ impl PhoneHandler {
             idempotent_hint = true,
             open_world_hint = false,
         ),
-        description = "Release this session's phone lease when its task ends, so another session can drive immediately. \
-        It also frees the phone: a daemon-managed runner is stopped right away, so the phone leaves automation \
-        mode, unless a live viewer, an active phone_hold or a recording keeps it (IPHONE_USE_TASK_END_RELEASE=0 \
-        keeps the runner until the idle window); the next phone tool brings it back. \
-        Unlike phone_hold(secs=0), this gives up ownership rather than merely clearing a pause. It sends no \
-        phone input and returns ok with owner=null; releasing an already-unowned phone succeeds. A different \
-        session's active lease returns phone_owned and is never taken over. Authentication/transport \
-        failures are errors; check phone_status.owner before assuming the lease was released."
+        description = "Release this session's phone lease when its task ends so another session can drive. Also \
+        frees the phone: a daemon-managed runner stops at once (the phone leaves automation mode) \
+        unless a live viewer, an active phone_hold or a recording keeps it; the next phone tool \
+        brings it back. Unlike phone_hold(secs=0) this gives up ownership. Sends no input, returns \
+        owner=null; releasing an unowned phone succeeds; another session's lease returns phone_owned \
+        and is never taken over."
     )]
     async fn phone_release_owner(&self) -> CallToolResult {
         // A released lease is a run boundary.
         self.progress_reset();
         match self.daemon.release_owner().await {
-            Ok(body) => CallToolResult::success(vec![Content::text(body)]),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("release failed: {e:#}"))]),
+            Ok(body) => CallToolResult::success(vec![ContentBlock::text(body)]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("release failed: {e:#}"))]),
         }
     }
 
@@ -2610,16 +3063,12 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Log the app on screen in with the user's OWN account from their password \
-        vault (bitwarden-use on the Mac). The daemon reads the vault entry and types it into the \
-        phone, so no password or username passes through this conversation. Use it when an app \
-        shows its login page during a task the user asked for. The entry is matched to the app; \
-        when several match, the answer lists their names: ask the user, then pass `item` (and \
-        `user` when names repeat). Existing-account login only: never sign-up, password changes \
-        or payment. When the answer has needs_code, the app sent a verification code: call again \
-        with code_via (sms or mail) and code_from (the sender) once it has arrived; at most two \
-        code requests per login. A push approval on another device needs the user. Read the \
-        screen afterwards to confirm the login."
+        description = "Log the app on screen in with the user's OWN account from their password vault \
+        (bitwarden-use on the Mac): the daemon reads the entry and types it, so no credential passes \
+        through this conversation. Use when an app shows its login page during the user's task. \
+        Several matching entries: the answer lists their names; ask the user, then pass item (and \
+        user). Existing accounts only — never sign-up, password change or payment. needs_code: call \
+        again with code_via (sms|mail) and code_from (max two)."
     )]
     async fn phone_login(&self, Parameters(params): Parameters<LoginParams>) -> CallToolResult {
         let (path, body) = match &params.code_via {
@@ -2642,7 +3091,7 @@ impl PhoneHandler {
             .await
         {
             Ok(response) => daemon_read_result(&response),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("login failed: {e:#}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("login failed: {e:#}"))]),
         }
     }
 
@@ -2652,13 +3101,12 @@ impl PhoneHandler {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Find installed deterministic per-app flows before exploring a task: a matching phone_flow_run can \
-        replay it without model decisions or screenshots. Filters category, app and verified combine; app is \
-        a registry app directory or bundle id, not a display-name search. Compact rows report id, \
-        description, inputs, risk and compatibility with this phone's app version; detail=true returns full \
-        JSON. verified means a recorded hardware run, not a guarantee for every current version. Use \
-        phone_flow_info to inspect effects before running. An empty store needs phone_flow_update once; a \
-        filter with no matches is not proof that the whole store is empty."
+        description = "Installed deterministic per-app flows — check before exploring a task: phone_flow_run \
+        replays one without model decisions or screenshots. Filters category, app (registry app dir \
+        or bundle id, not a display name) and verified combine. Rows: id, description, inputs, risk, \
+        compat with this phone's app version; detail=true for full JSON. verified = a recorded \
+        hardware run, not a guarantee. phone_flow_info shows effects. An empty store needs \
+        phone_flow_update once; a filter miss ≠ empty store."
     )]
     async fn phone_flow_list(
         &self,
@@ -2683,12 +3131,12 @@ impl PhoneHandler {
                 } else {
                     crate::compact::flow_list(&json).unwrap_or_else(|| json.to_string())
                 };
-                let mut result = CallToolResult::success(vec![Content::text(text)]);
+                let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
                 result.structured_content = Some(json);
                 result
             }
             Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("flow list failed: {e:#}"))])
+                CallToolResult::error(vec![ContentBlock::text(format!("flow list failed: {e:#}"))])
             }
         }
     }
@@ -2707,14 +3155,14 @@ impl PhoneHandler {
         Parameters(FlowInfoParams { id }): Parameters<FlowInfoParams>,
     ) -> CallToolResult {
         if !crate::registry::valid_flow_id(&id) {
-            return CallToolResult::error(vec![Content::text(format!(
+            return CallToolResult::error(vec![ContentBlock::text(format!(
                 "{id:?} is not a registry id; expected <app>/<flow> lowercase slugs"
             ))]);
         }
         match crate::registry::info(&id) {
-            Ok(detail) => CallToolResult::success(vec![Content::text(detail.to_string())]),
+            Ok(detail) => CallToolResult::success(vec![ContentBlock::text(detail.to_string())]),
             Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("flow info failed: {e:#}"))])
+                CallToolResult::error(vec![ContentBlock::text(format!("flow info failed: {e:#}"))])
             }
         }
     }
@@ -2726,20 +3174,12 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Run one flow exactly once — an installed registry id, or a flow file \
-        path (*.json, e.g. a phone_flow_draft you are proving before publishing). A flow \
-        that declares `outputs` returns what it read as top-level `outputs` (e.g. today's \
-        steps); verify=true also checks their shape against the recorded fixture. A \
-        read_only/navigation flow that misses an element runs its other-language variant \
-        once (`fallback_from` says so): \
-        the daemon validates the whole sequence, holds one control lock, and stops at \
-        the first failed step. The happy path costs one tool call and zero screenshots. \
-        Requires phone_status drivable=true. Pass the flow's declared inputs; a flow \
-        declared risk=side_effect is refused unless confirm=true; a flow whose compat is broken or \
-        incompatible for the installed app version is refused unless force=true. The result reports \
-        completed/applied counts and the failed step; retry_safe=false means DO NOT \
-        replay — inspect phone_elements, repair the flow, do not guess. Unverified flows \
-        (verified=false in phone_flow_list) may need a checkpoint screenshot afterwards."
+        description = "Run one flow exactly once: an installed registry id or a flow file (*.json, e.g. a draft \
+        being proved). Pass its declared inputs; risk=side_effect needs confirm=true; compat \
+        broken/incompatible for the installed app version needs force=true. Declared `outputs` come \
+        back top-level (verify=true checks them). One lock, whole-sequence validation, stops at the \
+        first failed step; a read_only flow missing an element retries its other-language variant. \
+        retry_safe=false: DO NOT replay, repair the flow."
     )]
     async fn phone_flow_run(
         &self,
@@ -2755,29 +3195,29 @@ impl PhoneHandler {
         self.progress_reset();
         let is_file = id.ends_with(".json");
         if !is_file && !crate::registry::valid_flow_id(&id) {
-            return CallToolResult::error(vec![Content::text(format!(
+            return CallToolResult::error(vec![ContentBlock::text(format!(
                 "{id:?} is neither a registry id (<app>/<flow> lowercase slugs) nor a .json flow file"
             ))]);
         }
         let path = match crate::registry::resolve_target(&id) {
             Ok(path) => path,
-            Err(e) => return CallToolResult::error(vec![Content::text(format!("{e:#}"))]),
+            Err(e) => return CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]),
         };
         let flow = match crate::flow::load_flow(&path) {
             Ok(flow) => flow,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "flow {id} failed validation: {e:#}"
                 ))])
             }
         };
         if let Err(e) = crate::flow::check_input_map(&inputs, &flow.inputs) {
-            return CallToolResult::error(vec![Content::text(format!("{e:#}"))]);
+            return CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]);
         }
         let (compat, _installed) = match crate::flow::compat_gate(&flow, &self.daemon, force).await
         {
             Ok(gate) => gate,
-            Err(e) => return CallToolResult::error(vec![Content::text(format!("{e:#}"))]),
+            Err(e) => return CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]),
         };
         // One shared execution path with the CLI: the daemon's failure body is
         // kept whole and diagnosed, never reverse-parsed out of an error
@@ -2790,7 +3230,7 @@ impl PhoneHandler {
             // Nothing came back at all — a transport failure, or the flow was
             // refused before dispatch. There is no result to diagnose.
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "flow {id} did not run: {e:#}. Nothing was recorded; check phone_status \
                      and do NOT replay blindly."
                 ))])
@@ -2884,14 +3324,12 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Hand ONE whole goal to a fast on-phone agent instead of driving it step by \
-        step: TypeSafe's Jev picks each next operation and target from the screen's element table \
-        (~1–2 s per step instead of a model turn), a small LLM types field values. Use it for a \
-        clear multi-step goal with no saved flow (check phone_flow_list first). It stops with \
-        status done / blocked / max_steps and the step history; it answers BLOCKED rather than \
-        send, pay, delete or share anything the goal did not explicitly ask for — still confirm \
-        such goals with the user first. Verify the end screen yourself. Needs TYPESAFE_API_KEY \
-        (or ~/.config/typesafe/key) and, for typing, TEXT_MODEL_API_KEY (or ~/.config/openrouter/key)."
+        description = "Hand ONE whole goal to the fast on-phone agent (TypeSafe Jev picks each step from the \
+        element table in ~1–2 s; a small LLM types values). For a clear multi-step goal with no \
+        saved flow (check phone_flow_list first). Returns status done|blocked|max_steps with the \
+        step history; it answers BLOCKED rather than send, pay, delete or share anything the goal \
+        did not ask for — still confirm such goals with the user and verify the end screen. Needs \
+        TYPESAFE_API_KEY (+TEXT_MODEL_API_KEY to type)."
     )]
     async fn phone_jev_run(
         &self,
@@ -2905,10 +3343,10 @@ impl PhoneHandler {
         };
         match crate::jev::run(&self.daemon, options).await {
             Ok(report) if report["ok"] == true => {
-                CallToolResult::success(vec![Content::text(report.to_string())])
+                CallToolResult::success(vec![ContentBlock::text(report.to_string())])
             }
-            Ok(report) => CallToolResult::error(vec![Content::text(report.to_string())]),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("jev did not run: {e:#}"))]),
+            Ok(report) => CallToolResult::error(vec![ContentBlock::text(report.to_string())]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("jev did not run: {e:#}"))]),
         }
     }
 
@@ -2919,15 +3357,12 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = false,
         ),
-        description = "Turn what you just did on the phone into a flow. The daemon records \
-        every action it applied in the current app (single actions and phone_run_steps \
-        batches, not flow runs); this returns that trail as a flow v1 document (snapshot \
-        taps become label/identifier locators, typed text becomes named inputs and is never \
-        included) plus a `todo` list of what to fix. Call it when a response carried \
-        `flow_suggestion`, or after any multi-step task with no matching flow — but ASK THE \
-        USER before saving. With save_as, the draft is written to that new file and \
-        validated; fix the todo items, prove it with phone_flow_run(id=<file>), then publish \
-        only with the user's OK."
+        description = "Turn what you just did on the phone into a flow: the daemon's trail of applied actions in \
+        the current app (not flow runs) as a flow v1 document — snapshot taps become \
+        label/identifier locators, typed text becomes named inputs and is never included — plus a \
+        `todo` list. Call it on `flow_suggestion` or after a multi-step task with no flow, but ASK \
+        THE USER before saving. save_as writes and validates the file; fix the todos, prove it with \
+        phone_flow_run, publish only with the user's OK."
     )]
     async fn phone_flow_draft(
         &self,
@@ -2936,18 +3371,18 @@ impl PhoneHandler {
         let response = match self.daemon.flow_draft().await {
             Ok(response) => response,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "flow draft failed: {e:#}"
                 ))])
             }
         };
         let Some(mut draft) = response.json.clone().filter(|_| response.status.is_success()) else {
-            return CallToolResult::error(vec![Content::text(response.body().to_string())]);
+            return CallToolResult::error(vec![ContentBlock::text(response.body().to_string())]);
         };
         if let Some(path) = save_as {
             // Read-only means nothing is written, a local file included.
             if *self.profile == ToolProfile::ReadOnly {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "save_as is not available with {TOOLS_ENV}=readonly; call phone_flow_draft without save_as to get the draft"
                 ))]);
             }
@@ -2957,13 +3392,13 @@ impl PhoneHandler {
                     draft["validation"] = validation;
                 }
                 Err(e) => {
-                    return CallToolResult::error(vec![Content::text(format!(
+                    return CallToolResult::error(vec![ContentBlock::text(format!(
                         "could not save the draft to {path}: {e:#}"
                     ))])
                 }
             }
         }
-        CallToolResult::success(vec![Content::text(draft.to_string())])
+        CallToolResult::success(vec![ContentBlock::text(draft.to_string())])
     }
 
     #[tool(
@@ -2973,13 +3408,12 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Publish a working flow to the official registry through the user's GitHub CLI login: forks if \
-        needed, writes the flow and any new app.json, rebuilds index.json, pushes a branch and opens a \
-        public pull request. Requires confirm=true only after the user agrees to that publication. First \
-        create a draft with phone_flow_draft and prove it with phone_flow_run; use phone_flow_report to \
-        report an existing flow problem. Put device/iOS/date in verified_on; unverified flows open a draft \
-        PR. source is a local file or installed flow id; aliases are foreground-app labels by language. \
-        Returns id, repo, branch, head and pr_url; inspect the URL before retrying a failed publication."
+        description = "Publish a working flow to the official registry through the user's GitHub CLI: fork if \
+        needed, write the flow and any new app.json, rebuild index.json, push a branch, open a \
+        public PR. confirm=true only after the user agreed to that publication. Draft with \
+        phone_flow_draft and prove with phone_flow_run first; phone_flow_report is for problems in \
+        existing flows. verified_on takes device/iOS/date; unverified flows open a draft PR. Returns \
+        id, repo, branch, head, pr_url; inspect it before retrying."
     )]
     async fn phone_flow_publish(
         &self,
@@ -2993,13 +3427,13 @@ impl PhoneHandler {
         }): Parameters<FlowPublishParams>,
     ) -> CallToolResult {
         if !confirm {
-            return CallToolResult::error(vec![Content::text(
+            return CallToolResult::error(vec![ContentBlock::text(
                 "phone_flow_publish opens a public pull request; ask the user, then call again with confirm=true",
             )]);
         }
         let path = match crate::contrib::publish_source(&source) {
             Ok(path) => path,
-            Err(e) => return CallToolResult::error(vec![Content::text(format!("{e:#}"))]),
+            Err(e) => return CallToolResult::error(vec![ContentBlock::text(format!("{e:#}"))]),
         };
         let options = crate::contrib::PublishOptions {
             id,
@@ -3009,14 +3443,14 @@ impl PhoneHandler {
             draft: false,
         };
         match tokio::task::spawn_blocking(move || crate::contrib::publish(&path, &options)).await {
-            Ok(Ok(report)) => CallToolResult::success(vec![Content::text(
+            Ok(Ok(report)) => CallToolResult::success(vec![ContentBlock::text(
                 serde_json::to_string(&report).unwrap_or_default(),
             )]),
             Ok(Err(e)) => {
-                CallToolResult::error(vec![Content::text(format!("publish failed: {e:#}"))])
+                CallToolResult::error(vec![ContentBlock::text(format!("publish failed: {e:#}"))])
             }
             Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("publish task failed: {e}"))])
+                CallToolResult::error(vec![ContentBlock::text(format!("publish task failed: {e}"))])
             }
         }
     }
@@ -3040,12 +3474,12 @@ impl PhoneHandler {
         Parameters(FlowReportParams { id, note, confirm }): Parameters<FlowReportParams>,
     ) -> CallToolResult {
         if !confirm {
-            return CallToolResult::error(vec![Content::text(
+            return CallToolResult::error(vec![ContentBlock::text(
                 "phone_flow_report opens a public issue; ask the user, then call again with confirm=true",
             )]);
         }
         if !crate::registry::valid_flow_id(&id) {
-            return CallToolResult::error(vec![Content::text(format!(
+            return CallToolResult::error(vec![ContentBlock::text(format!(
                 "{id:?} is not a registry id"
             ))]);
         }
@@ -3056,7 +3490,7 @@ impl PhoneHandler {
                     ..Default::default()
                 });
         if context.result.is_none() && note.as_deref().is_none_or(|n| n.trim().is_empty()) {
-            return CallToolResult::error(vec![Content::text(
+            return CallToolResult::error(vec![ContentBlock::text(
                 "no captured failure for this flow in this session — run it first, or pass a note describing what went wrong",
             )]);
         }
@@ -3077,14 +3511,14 @@ impl PhoneHandler {
             }
         }
         match tokio::task::spawn_blocking(move || crate::contrib::report(&context)).await {
-            Ok(Ok(outcome)) => CallToolResult::success(vec![Content::text(
+            Ok(Ok(outcome)) => CallToolResult::success(vec![ContentBlock::text(
                 serde_json::to_string(&outcome).unwrap_or_default(),
             )]),
             Ok(Err(e)) => {
-                CallToolResult::error(vec![Content::text(format!("report failed: {e:#}"))])
+                CallToolResult::error(vec![ContentBlock::text(format!("report failed: {e:#}"))])
             }
             Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("report task failed: {e}"))])
+                CallToolResult::error(vec![ContentBlock::text(format!("report task failed: {e}"))])
             }
         }
     }
@@ -3104,11 +3538,11 @@ impl PhoneHandler {
     )]
     async fn phone_flow_update(&self) -> CallToolResult {
         match crate::registry::update().await {
-            Ok(report) => CallToolResult::success(vec![Content::text(
+            Ok(report) => CallToolResult::success(vec![ContentBlock::text(
                 serde_json::to_string(&report).unwrap_or_default(),
             )]),
             Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("flow update failed: {e:#}"))])
+                CallToolResult::error(vec![ContentBlock::text(format!("flow update failed: {e:#}"))])
             }
         }
     }
@@ -3124,13 +3558,12 @@ impl PhoneHandler {
             idempotent_hint = false,
             open_world_hint = true,
         ),
-        description = "Capture and read the paired phone's live system log for app debugging; use phone_crashes for saved \
-        crash reports instead. Start capture, reproduce the issue, then read (the default); stop releases \
-        the relay, while clear discards the in-memory buffer. Requires a reachable, paired device; \
-        connection/auth failures are errors, not an empty log. Capture self-stops after 15 minutes without \
-        reads. Filters apply to read results; pass the returned next cursor as since for incremental reads. \
-        Output lines are #seq time process[pid] level: message; error includes faults. Logs can contain \
-        private app data: collect only what the task needs."
+        description = "Capture and read the paired phone's live system log for app debugging (phone_crashes for \
+        saved crash reports). action: start, then reproduce, then read (default; filters \
+        process/contains/level, pass the returned next as since); stop releases the relay, clear \
+        drops the buffer. Connection/auth failures are errors, not an empty log. Capture stops \
+        itself after 15 min without reads. Lines: #seq time process[pid] level: message. Logs may \
+        hold private data: collect only what the task needs."
     )]
     async fn phone_logs(&self, Parameters(params): Parameters<LogsParams>) -> CallToolResult {
         let filter = crate::device::LogsFilter {
@@ -3141,7 +3574,7 @@ impl PhoneHandler {
             limit: params.limit,
         };
         let response = match crate::device::logs_call(params.action.as_deref(), filter) {
-            Err(error) => return CallToolResult::error(vec![Content::text(error)]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
             Ok(crate::device::LogsCall::Read(path)) => {
                 match self.daemon.request_json(reqwest::Method::GET, &path, None).await {
                     Ok(response) => return list_result(&response, crate::device::logs),
@@ -3156,7 +3589,7 @@ impl PhoneHandler {
         };
         match response {
             Ok(response) => rendered_result(&response, crate::device::logs_control),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("logs failed: {e:#}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("logs failed: {e:#}"))]),
         }
     }
 
@@ -3172,7 +3605,7 @@ impl PhoneHandler {
     ) -> CallToolResult {
         let path = match crate::device::crashes_path(name.as_deref(), process.as_deref(), limit) {
             Ok(path) => path,
-            Err(error) => return CallToolResult::error(vec![Content::text(error)]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
         let render = if name.is_some() {
             crate::device::crash_report
@@ -3181,7 +3614,7 @@ impl PhoneHandler {
         };
         match self.daemon.request_json(reqwest::Method::GET, &path, None).await {
             Ok(response) => list_result(&response, render),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("crashes failed: {e:#}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("crashes failed: {e:#}"))]),
         }
     }
 
@@ -3205,7 +3638,7 @@ impl PhoneHandler {
     ) -> CallToolResult {
         let body = match crate::device::location_body(lat, lon, clear.unwrap_or(false)) {
             Ok(body) => body,
-            Err(error) => return CallToolResult::error(vec![Content::text(error)]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
         match self
             .daemon
@@ -3215,7 +3648,7 @@ impl PhoneHandler {
             Ok(response) => {
                 rendered_result(&response, |json| crate::device::location(json, &body))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!(
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "set location failed: {e:#}; whether the phone took it is unknown"
             ))]),
         }
@@ -3242,7 +3675,7 @@ impl PhoneHandler {
     ) -> CallToolResult {
         let body = match crate::device::record_body(&action) {
             Ok(body) => body,
-            Err(error) => return CallToolResult::error(vec![Content::text(error)]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
         let response = match &body {
             Some(body) => {
@@ -3258,7 +3691,7 @@ impl PhoneHandler {
         };
         match response {
             Ok(response) => rendered_result(&response, crate::device::recording),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("record failed: {e:#}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("record failed: {e:#}"))]),
         }
     }
 
@@ -3285,11 +3718,11 @@ impl PhoneHandler {
             fresh.unwrap_or(false),
         ) {
             Ok(body) => body,
-            Err(error) => return CallToolResult::error(vec![Content::text(error)]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
         match self.daemon.install(&body).await {
             Ok(response) => rendered_result(&response, crate::device::installed),
-            Err(e) => CallToolResult::error(vec![Content::text(format!(
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "install failed: {e:#}. Whether the app got installed is unknown: check with \
                  phone_apps (source=installed) before trying again."
             ))]),
@@ -3316,18 +3749,18 @@ impl PhoneHandler {
     ) -> CallToolResult {
         let path = match crate::device::app_notes_path(&bundle) {
             Ok(path) => path,
-            Err(error) => return CallToolResult::error(vec![Content::text(error)]),
+            Err(error) => return CallToolResult::error(vec![ContentBlock::text(error)]),
         };
         let Some(text) = text else {
             return match self.daemon.request_json(reqwest::Method::GET, &path, None).await {
                 Ok(response) => list_result(&response, crate::device::app_notes),
                 Err(e) => {
-                    CallToolResult::error(vec![Content::text(format!("app notes failed: {e:#}"))])
+                    CallToolResult::error(vec![ContentBlock::text(format!("app notes failed: {e:#}"))])
                 }
             };
         };
         if text.len() > crate::device::NOTES_MAX_BYTES {
-            return CallToolResult::error(vec![Content::text(format!(
+            return CallToolResult::error(vec![ContentBlock::text(format!(
                 "notes are {} bytes; the limit is {} — shorten them. Nothing was saved.",
                 text.len(),
                 crate::device::NOTES_MAX_BYTES
@@ -3339,7 +3772,7 @@ impl PhoneHandler {
             Ok(response) => rendered_result(&response, |json| {
                 (json["ok"] == true).then(|| format!("saved {bytes} bytes of notes for {bundle}"))
             }),
-            Err(e) => CallToolResult::error(vec![Content::text(format!(
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
                 "saving app notes failed: {e:#}"
             ))]),
         }
@@ -3376,6 +3809,58 @@ fn slim_schema(value: &mut serde_json::Value) {
             }) {
                 map.remove("format");
             }
+            // `Option<T>` comes out as `"type":[T,"null"],"default":null`: an
+            // omitted property already means none, so the null arm and the
+            // null default only cost bytes (58 and 114 times over tools/list).
+            if map.get("default").is_some_and(serde_json::Value::is_null) {
+                map.remove("default");
+            }
+            // `deny_unknown_fields` is enforced by the server on every call,
+            // with an error naming the field; stating it 63 times in the
+            // listing only costs bytes. A `const` already fixes the type.
+            if map.get("additionalProperties") == Some(&serde_json::Value::Bool(false)) {
+                map.remove("additionalProperties");
+            }
+            if map.contains_key("const") {
+                map.remove("type");
+            }
+            if let Some(serde_json::Value::Array(types)) = map.get("type") {
+                let kept: Vec<_> = types
+                    .iter()
+                    .filter(|t| t.as_str() != Some("null"))
+                    .cloned()
+                    .collect();
+                if kept.len() == 1 && kept.len() < types.len() {
+                    map.insert("type".into(), kept.into_iter().next().unwrap());
+                }
+            }
+            // `Option<Struct>` is `anyOf:[{$ref},{type:null}]`: keep the ref
+            // (its siblings, such as the description, stay).
+            let inline = match map.get("anyOf") {
+                Some(serde_json::Value::Array(arms)) if arms.len() == 2 => {
+                    let mut kept = arms.iter().filter(|arm| {
+                        arm.get("type").and_then(serde_json::Value::as_str) != Some("null")
+                    });
+                    match (kept.next(), kept.next()) {
+                        (Some(serde_json::Value::Object(arm)), None) => Some(arm.clone()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(arm) = inline {
+                map.remove("anyOf");
+                for (key, value) in arm {
+                    map.entry(key).or_insert(value);
+                }
+            }
+            // A doc comment's fenced example (a Rust doctest on a shared core
+            // type) is for the crate's reader, not the model.
+            if let Some(serde_json::Value::String(text)) = map.get_mut("description") {
+                if text.contains("```") {
+                    *text = strip_code_fences(text);
+                }
+            }
             for (key, child) in map.iter_mut() {
                 if key == "properties" || key == "$defs" || key == "definitions" {
                     if let serde_json::Value::Object(props) = child {
@@ -3393,14 +3878,113 @@ fn slim_schema(value: &mut serde_json::Value) {
     }
 }
 
-/// `tools/list` with every input schema slimmed (see [`slim_schema`]).
+/// `text` without its fenced code blocks, surrounding blank lines collapsed.
+fn strip_code_fences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("```") {
+        out.push_str(&rest[..start]);
+        match rest[start + 3..].find("```") {
+            Some(end) => rest = &rest[start + 3 + end + 3..],
+            None => {
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out.split("\n\n")
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Fewest copies, and smallest copy, worth a `$defs` entry: a `$ref` costs
+/// about 27 bytes, so three 40-byte copies already come out ahead.
+const HOIST_MIN_COPIES: usize = 3;
+const HOIST_MIN_BYTES: usize = 40;
+
+/// Property schemas repeated verbatim across one tool's schema (every
+/// `phone_run_steps` kind states `after_ms` the same way) are stated once
+/// under `$defs` and referenced from each place. A property whose name is
+/// already a definition is left alone.
+fn hoist_repeated_properties(root: &mut serde_json::Map<String, serde_json::Value>) {
+    fn visit(value: &mut serde_json::Value, f: &mut dyn FnMut(&str, &mut serde_json::Value)) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map.iter_mut() {
+                    if key == "properties" {
+                        if let serde_json::Value::Object(props) = child {
+                            for (name, schema) in props.iter_mut() {
+                                f(name, schema);
+                                visit(schema, f);
+                            }
+                        }
+                    } else {
+                        visit(child, f);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(|item| visit(item, f)),
+            _ => {}
+        }
+    }
+    let mut counts: std::collections::BTreeMap<(String, String), usize> = Default::default();
+    let mut whole = serde_json::Value::Object(std::mem::take(root));
+    visit(&mut whole, &mut |name, schema| {
+        if schema.is_object() && schema.get("$ref").is_none() {
+            let canonical = schema.to_string();
+            if canonical.len() >= HOIST_MIN_BYTES {
+                *counts.entry((name.to_string(), canonical)).or_default() += 1;
+            }
+        }
+    });
+    let existing: std::collections::BTreeSet<String> = whole
+        .get("$defs")
+        .and_then(serde_json::Value::as_object)
+        .map(|defs| defs.keys().cloned().collect())
+        .unwrap_or_default();
+    let mut hoisted: std::collections::BTreeMap<String, (String, serde_json::Value)> = Default::default();
+    for ((name, canonical), copies) in counts {
+        if copies >= HOIST_MIN_COPIES && !existing.contains(&name) && !hoisted.contains_key(&name) {
+            let schema = serde_json::from_str(&canonical).expect("canonical schema");
+            hoisted.insert(name, (canonical, schema));
+        }
+    }
+    if !hoisted.is_empty() {
+        visit(&mut whole, &mut |name, schema| {
+            let Some((canonical, _)) = hoisted.get(name) else { return };
+            let rendered = schema.to_string();
+            if rendered == *canonical {
+                *schema = serde_json::json!({ "$ref": format!("#/$defs/{name}") });
+            }
+        });
+        let defs = whole
+            .as_object_mut()
+            .unwrap()
+            .entry("$defs")
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(defs) = defs.as_object_mut() {
+            for (name, (_, schema)) in hoisted {
+                defs.insert(name, schema);
+            }
+        }
+    }
+    if let serde_json::Value::Object(map) = whole {
+        *root = map;
+    }
+}
+
+/// `tools/list` with every input schema slimmed (see [`slim_schema`] and
+/// [`hoist_repeated_properties`]).
 fn slim_tools(tools: Vec<rmcp::model::Tool>) -> Vec<rmcp::model::Tool> {
     tools
         .into_iter()
         .map(|mut tool| {
             let mut schema = serde_json::Value::Object((*tool.input_schema).clone());
             slim_schema(&mut schema);
-            if let serde_json::Value::Object(map) = schema {
+            if let serde_json::Value::Object(mut map) = schema {
+                hoist_repeated_properties(&mut map);
                 tool.input_schema = std::sync::Arc::new(map);
             }
             tool
@@ -3423,13 +4007,25 @@ fn finish_result(tool: &str, result: CallToolResult, mode: StructuredMode) -> Ca
     }
 }
 
+fn supports_error_detail(tool: &str) -> bool {
+    matches!(tool, "phone_tap" | "phone_type" | "phone_tap_text" | "phone_run_steps")
+}
+
+fn error_mode(mode: StructuredMode, detail: bool, failed: bool) -> StructuredMode {
+    if detail && failed && mode == StructuredMode::Slim {
+        StructuredMode::Full
+    } else {
+        mode
+    }
+}
+
 /// What `tools/list` answers under `profile`: the tools it exposes, with
 /// slimmed schemas plus the MCP Apps `_meta`.
 fn listed_tools(profile: &ToolProfile) -> Vec<rmcp::model::Tool> {
     let tools = PhoneHandler::tool_router()
         .list_all()
         .into_iter()
-        .filter(|tool| profile.allows(tool))
+        .filter(|tool| profile.allows(tool) && (!observer() || observer_read(&tool.name)))
         .map(|mut tool| {
             if *profile == ToolProfile::ReadOnly && tool.name == "phone_flow_draft" {
                 let annotations = tool.annotations.as_mut().expect("draft annotations");
@@ -3457,8 +4053,15 @@ fn listed_tools(profile: &ToolProfile) -> Vec<rmcp::model::Tool> {
                 let mut schema = (*tool.input_schema).clone();
                 let properties = schema.entry("properties").or_insert_with(|| serde_json::json!({}));
                 if let Some(properties) = properties.as_object_mut() {
+                    // Short on purpose: it is repeated on 42 tools; the
+                    // server instructions explain it once.
+                    if supports_error_detail(&tool.name) {
+                        properties.insert("detail".into(), serde_json::json!({
+                            "type":"boolean", "description":"Full structured error for this call"
+                        }));
+                    }
                     properties.insert("instance".into(), serde_json::json!({"type":"string",
-                        "description":"Installed local instance name, such as i13 or default. Omit to use the configured daemon. No fallback on failure."}));
+                        "description":"daemon instance name"}));
                 }
                 tool.input_schema = std::sync::Arc::new(schema);
             }
@@ -3476,19 +4079,33 @@ pub(crate) fn tool_count() -> usize {
 
 /// Which tools this server lists and accepts (`IPHONE_USE_MCP_TOOLS`).
 ///
-/// `all` (the default) is the whole surface; `readonly` keeps the tools
+/// `all` (the default) is the whole surface; `core` is everything but the
+/// developer tools ([`DEVELOPER_TOOLS`]); `readonly` keeps the tools
 /// annotated `read_only_hint = true` (they never act on the phone); a comma
 /// list is an explicit allowlist of tool names. A hidden tool is neither
 /// listed nor callable: a call is refused with a message naming the setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ToolProfile {
     All,
+    Core,
     ReadOnly,
     Allow(std::collections::BTreeSet<String>),
 }
 
 /// The environment variable that selects a [`ToolProfile`].
 const TOOLS_ENV: &str = "IPHONE_USE_MCP_TOOLS";
+
+/// Tools for app debugging and device management rather than driving the
+/// phone; `core` leaves them out so an ordinary session does not pay for
+/// their schemas.
+pub(crate) const DEVELOPER_TOOLS: [&str; 6] = [
+    "phone_app_notes",
+    "phone_crashes",
+    "phone_install_app",
+    "phone_logs",
+    "phone_record",
+    "phone_set_location",
+];
 
 impl ToolProfile {
     /// Read `IPHONE_USE_MCP_TOOLS`; problems with it go to stderr (stdout is
@@ -3509,6 +4126,13 @@ impl ToolProfile {
         let raw = raw.map(str::trim).unwrap_or_default();
         match raw.to_ascii_lowercase().as_str() {
             "" | "all" => return (Self::All, Vec::new()),
+            "core" => return (Self::Core, Vec::new()),
+            "drive" => return Self::parse(Some(concat!(
+                "phone_instances,phone_status,phone_reconnect,phone_apps,phone_elements,",
+                "phone_ocr,phone_screenshot,phone_tap,phone_tap_element,phone_tap_label,",
+                "phone_tap_text,phone_type,phone_key,phone_scroll,phone_run_steps,",
+                "phone_shortcut,phone_hold,phone_release_owner,phone_flow_list,phone_flow_run"
+            ))),
             "readonly" | "read-only" | "read_only" => return (Self::ReadOnly, Vec::new()),
             _ => {}
         }
@@ -3526,13 +4150,17 @@ impl ToolProfile {
                 warnings.push(format!("{TOOLS_ENV}: unknown tool {name:?} ignored"));
             }
         }
+        // Only the allowlist needs this: the panel (phone_screen) fetches
+        // its frames through phone_screen_frame, so an operator who lists
+        // phone_screen gets a working panel without knowing about the frame
+        // tool. `readonly` includes it on its own merits (read_only_hint).
         if allowed.contains(crate::screen::SCREEN_TOOL) {
             allowed.insert(crate::screen::FRAME_TOOL.to_string());
         }
         if allowed.is_empty() {
             warnings.push(format!(
                 "{TOOLS_ENV}={raw:?} names no known tool; no tools are exposed \
-                 (use all, readonly, or a comma list of tool names)"
+                 (use all, core, readonly, or a comma list of tool names)"
             ));
         }
         (Self::Allow(allowed), warnings)
@@ -3541,6 +4169,7 @@ impl ToolProfile {
     fn allows(&self, tool: &rmcp::model::Tool) -> bool {
         match self {
             Self::All => true,
+            Self::Core => !DEVELOPER_TOOLS.contains(&tool.name.as_ref()),
             Self::ReadOnly => {
                 // The handler refuses save_as in this profile; discovery below
                 // advertises only the side-effect-free draft operation.
@@ -3562,6 +4191,10 @@ impl ToolProfile {
         }
         let why = match self {
             Self::All => return None,
+            Self::Core => format!(
+                "{TOOLS_ENV}=core leaves out the developer tools ({})",
+                DEVELOPER_TOOLS.join(", ")
+            ),
             Self::ReadOnly => format!(
                 "{TOOLS_ENV}=readonly exposes only read-only tools (observation, lookup, flow \
                  list/info/draft)"
@@ -3571,10 +4204,10 @@ impl ToolProfile {
                 names.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
             ),
         };
-        Some(CallToolResult::error(vec![Content::text(format!(
+        Some(CallToolResult::error(vec![ContentBlock::text(format!(
             "{name} is not available in this session: {why}. Nothing was sent to the phone. \
-             The operator can change {TOOLS_ENV} in the MCP server's environment (all, readonly, \
-             or a comma list of tool names)."
+             The operator can change {TOOLS_ENV} in the MCP server's environment (all, core, drive, \
+             readonly, or a comma list of tool names)."
         ))]))
     }
 }
@@ -3643,6 +4276,13 @@ fn shape_structured(mut result: CallToolResult, mode: StructuredMode) -> CallToo
             }
             let mut slim = serde_json::Map::new();
             for (key, value) in full {
+                if key == "verification" && value["reason"] == "pasted_value" && value["verified"] == true {
+                    slim.insert(key.clone(), serde_json::json!({
+                        "verified":true, "scope":"element_value", "reason":"pasted_value",
+                        "redrawn":value["redrawn"] == true, "application_commit":"not_verified"
+                    }));
+                    continue;
+                }
                 if key == "app_lifecycle" {
                     let receipt: serde_json::Map<String, serde_json::Value> = ["terminate_acknowledged", "launch_attempted"]
                         .into_iter().filter_map(|name| value.get(name).filter(|field| field.is_boolean())
@@ -3715,10 +4355,15 @@ fn keep_codex_images(mut result: CallToolResult, codex_client: bool) -> CallTool
         })
         .collect::<Vec<_>>();
     if !verdict.is_empty() {
-        result.content.push(Content::text(verdict.join(" ")));
+        result.content.push(ContentBlock::text(verdict.join(" ")));
     }
     result
 }
+
+/// The newest MCP revision served. 2026-07-28 drops `initialize` and the
+/// session with it; the per-session phone owner (`http.rs`) and the client
+/// name the Codex image handling reads both come from that handshake.
+const MAX_PROTOCOL: ProtocolVersion = ProtocolVersion::V_2025_11_25;
 
 #[tool_handler]
 impl ServerHandler for PhoneHandler {
@@ -3726,7 +4371,7 @@ impl ServerHandler for PhoneHandler {
         &self,
         mut request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<CallToolResult, rmcp::ErrorData> {
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         let instance = request.arguments.as_mut().and_then(|args| args.remove("instance"));
         let instance = match instance {
             Some(serde_json::Value::String(name)) if crate::instances::valid_name(&name) => Some(name),
@@ -3734,11 +4379,14 @@ impl ServerHandler for PhoneHandler {
             None => None,
         };
         let name = request.name.clone();
+        if observer() && !observer_read(&name) {
+            return Ok(not_sent_result("observer_not_controller", "Read-only MCP session".into()).into());
+        }
         if name == "phone_instances" && instance.is_some() {
             return Err(rmcp::ErrorData::invalid_params("phone_instances lists all installed instances and takes no instance argument", None));
         }
         if let Some(refusal) = self.profile.refusal(&name) {
-            return Ok(refusal);
+            return Ok(refusal.into());
         }
         let codex_client = context
             .peer
@@ -3750,24 +4398,41 @@ impl ServerHandler for PhoneHandler {
             None => None,
         };
         let handler = selected.as_ref().unwrap_or(self);
+        // Display the endpoint change, not a credential change on the same
+        // daemon. Routing and handler reuse still require same_target.
+        let show_instance = instance.as_deref().filter(|_| handler.daemon.base_url() != self.daemon.base_url());
+        let detail = if supports_error_detail(&name) {
+            match request.arguments.as_mut().and_then(|args| args.remove("detail")) {
+                Some(serde_json::Value::Bool(value)) => value,
+                None => false,
+                Some(_) => return Err(rmcp::ErrorData::invalid_params("detail must be boolean", None)),
+            }
+        } else {
+            false
+        };
         let mut reconnected = None;
-        if reconnect_on_use(&name, request.arguments.as_ref()) {
-            match handler.reconnect_for_use(&name).await {
+        if !observer() && reconnect_on_use(&name, request.arguments.as_ref()) {
+            match handler.reconnect_for_use(&name, &context).await {
                 Ok(note) => reconnected = note,
                 Err(stopped) => {
-                    let mut result = finish_result(&name, stopped, StructuredMode::from_env());
-                    if let Some(instance) = &instance {
-                        result.content.insert(0, Content::text(format!("instance: {instance}")));
+                    let mut result = finish_result(&name, stopped, error_mode(StructuredMode::from_env(), detail, true));
+                    if let Some(instance) = show_instance {
+                        result.content.insert(0, ContentBlock::text(format!("instance: {instance}")));
                     }
-                    return Ok(result);
+                    return Ok(result.into());
                 }
             }
         }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(handler, request, context);
-        let mut result = Self::tool_router().call(tcc).await?;
+        // No tool here asks the client for input or starts a task; anything
+        // but a finished result goes back as the router produced it.
+        let mut result = match Self::tool_router().call(tcc).await? {
+            rmcp::model::CallToolResponse::Complete(result) => result,
+            other => return Ok(other),
+        };
         // Last, so a result whose text is the JSON body still starts with it.
         if let Some(note) = reconnected {
-            result.content.push(Content::text(note));
+            result.content.push(ContentBlock::text(note));
         }
         if name == "phone_release_owner" || refused_as_released(&result) {
             // The task ended, or the phone was released under this session
@@ -3779,7 +4444,7 @@ impl ServerHandler for PhoneHandler {
         {
             handler.note_usable(true);
         }
-        result.meta.get_or_insert_with(rmcp::model::Meta::new).0
+        result.meta.get_or_insert_with(rmcp::model::MetaObject::new).0
             .insert("iphone-use/instance".into(), serde_json::json!(instance));
         if let Some(instance) = &instance {
             if name == "phone_screen" {
@@ -3787,14 +4452,15 @@ impl ServerHandler for PhoneHandler {
                     serde_json::json!(format!("iphone-use-screen-{instance}")));
             }
         }
+        let mode = error_mode(StructuredMode::from_env(), detail, result.is_error == Some(true));
         let mut result = keep_codex_images(
-            finish_result(&name, result, StructuredMode::from_env()),
+            finish_result(&name, result, mode),
             codex_client,
         );
-        if let Some(instance) = &instance {
-            result.content.insert(0, Content::text(format!("instance: {instance}")));
+        if let Some(instance) = show_instance {
+            result.content.insert(0, ContentBlock::text(format!("instance: {instance}")));
         }
-        Ok(result)
+        Ok(result.into())
     }
 
     async fn list_tools(
@@ -3802,11 +4468,9 @@ impl ServerHandler for PhoneHandler {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
-        Ok(rmcp::model::ListToolsResult {
-            tools: listed_tools(&self.profile),
-            meta: None,
-            next_cursor: None,
-        })
+        Ok(rmcp::model::ListToolsResult::with_all_items(listed_tools(
+            &self.profile,
+        )))
     }
 
     async fn list_resources(
@@ -3823,9 +4487,9 @@ impl ServerHandler for PhoneHandler {
         &self,
         request: rmcp::model::ReadResourceRequestParams,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::ReadResourceResult, rmcp::ErrorData> {
+    ) -> Result<rmcp::model::ReadResourceResponse, rmcp::ErrorData> {
         match crate::screen::read(&request.uri) {
-            Some(contents) => Ok(rmcp::model::ReadResourceResult::new(vec![contents])),
+            Some(contents) => Ok(rmcp::model::ReadResourceResult::new(vec![contents]).into()),
             None => Err(rmcp::ErrorData::resource_not_found(
                 format!("unknown resource {}", request.uri),
                 None,
@@ -3833,22 +4497,29 @@ impl ServerHandler for PhoneHandler {
         }
     }
 
-    fn get_info(&self) -> rmcp::model::ServerInfo {
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        std::borrow::Cow::Borrowed(ProtocolVersion::known_up_to(&MAX_PROTOCOL))
+    }
+
+    fn get_info(&self) -> rmcp::model::ServerConfig {
         InitializeResult::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
                 .build(),
         )
-            .with_protocol_version(ProtocolVersion::LATEST)
+            .with_protocol_version(MAX_PROTOCOL)
             .with_server_info(Implementation::new(
                 "iphone-use-mcp",
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Drive a real iPhone. The loop:\n\
+                "Drive a real iPhone. In a JavaScript REPL, use brackets with the exact advertised key, \
+                 e.g. await tools['mcp__iphone-use__phone_instances']({}). Hyphens in dot notation mean subtraction. \
+                 Native MCP clients call the listed tool directly. The loop:\n\
                  1. If the user names a phone or there are multiple installed phones, use phone_instances \
-                 and pass the chosen instance on every phone_* call. Omitted instance describes only the configured daemon, \
+                 and pass the chosen instance (an installed daemon instance name such as i13 or default) on every \
+                 phone_* call. Omitted instance describes only the configured daemon, \
                  never all phones. Explicit unavailable instances fail without fallback. \
                  phone_status — act only when drivable=true, with one exception: released=true (freed after the last task) is \
                  brought back by the next phone tool itself (elements, tap, run_steps, …), which waits for it and answers \
@@ -3876,7 +4547,8 @@ impl ServerHandler for PhoneHandler {
                  live panel; phone_screenshot is one model-visible image; phone_screen_frame belongs only to \
                  the panel. Screenshots only when pixels matter. Diagnostic/install/recording tools are for \
                  tasks that request those capabilities, not ordinary navigation.\n\
-                 4. Verify each step; `retry_safe:false` means never replay.\n\
+                 4. Verify each step; `retry_safe:false` means never replay. One action at a time per phone: \
+                 parallel phone tool calls run in no fixed order and their observations overlap; batch them instead.\n\
                  5. A response carrying `flow_suggestion`, or any finished multi-step task with no flow: \
                  ASK THE USER whether to save it. Only if they agree: phone_flow_draft, fix its todo list, \
                  phone_flow_run the file once, then phone_flow_publish(confirm=true) with their OK.\n\
@@ -3897,15 +4569,18 @@ fn phone_locator_has_condition(locator: &PhoneElementLocator) -> bool {
         locator.identifier.as_deref(),
         locator.kind.as_deref(),
         locator.value.as_deref(),
+        locator.value_contains.as_deref(),
     ]
     .into_iter()
     .flatten()
     .all(|text| !text.contains('\0'))
-        && locator
-            .label_contains
-            .as_ref()
-            .is_none_or(|text| !text.is_empty() && text.chars().count() <= 1000)
+        && [&locator.label_contains, &locator.value_contains]
+            .into_iter()
+            .flatten()
+            .all(|text| !text.is_empty() && text.chars().count() <= 1000)
+        && locator.within.as_ref().is_none_or(|within| within.is_valid())
         && (locator.label_contains.is_some()
+            || locator.value_contains.is_some()
             || locator.label.is_some()
             || locator.identifier.is_some()
             || locator.kind.is_some()
@@ -3933,6 +4608,38 @@ fn url_has_scheme(url: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
+fn valid_bind_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+const SET_VALUE_UNSUPPORTED: &str = "set_value_unsupported: this daemon does not confirm that set_value refuses \
+password fields, so the batch was not sent (outcome not_sent, retry_safe true). Update iphone-use, or tap the \
+field and use a type step.";
+
+/// `set_value` binds a phone_elements snapshot and is sent only after the
+/// daemon confirms it refuses password fields, which only phone_run_steps
+/// checks; a saved flow or suite cannot carry it.
+pub(crate) fn refuse_batch_only_step(step: &serde_json::Value) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        step.get("kind").and_then(serde_json::Value::as_str) != Some("set_value"),
+        "set_value binds a phone_elements snapshot and runs only in phone_run_steps; use tap_locator + type in flows"
+    );
+    Ok(())
+}
+
+fn batch_has_set_value(request: &serde_json::Value) -> bool {
+    request["steps"].as_array().is_some_and(|steps| {
+        steps.iter().any(|step| step["action"]["type"].as_str() == Some("set_value"))
+    })
+}
+
+/// Does `GET /agent/capabilities` promise that set_value honours refuse_secure?
+fn refuses_secure_set_value(capabilities: &serde_json::Value) -> bool {
+    capabilities["supported"]["set_value_refuse_secure"].as_bool() == Some(true)
+}
+
 pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::Value, String> {
     const MAX_STEPS: usize = 24;
     const MAX_AFTER_MS: u64 = 3_000;
@@ -3952,6 +4659,7 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
 
     let mut encoded = Vec::with_capacity(steps.len());
     let mut declared_wait_ms = 0_u64;
+    let mut bound: Vec<String> = Vec::new();
     for (index, step) in steps.into_iter().enumerate() {
         let mut action_step = |action: serde_json::Value, after_ms: u64| {
             declared_wait_ms = declared_wait_ms.saturating_add(after_ms);
@@ -3964,14 +4672,15 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
         let validate_after = |after_ms: u64| -> Result<(), String> {
             if after_ms > MAX_AFTER_MS {
                 Err(format!(
-                    "steps[{index}].after_ms exceeds {MAX_AFTER_MS}; no action was sent"
+                    "steps[{index}].after_ms exceeds {MAX_AFTER_MS}; no action was sent. Set after_ms to at most {MAX_AFTER_MS} and wait for what should appear next with a following step, e.g. {{\"kind\":\"wait_for\",\"expect\":{{\"present\":[{{\"label\":\"…\"}}]}},\"timeout_ms\":{}}} (after launch_app, the app's first screen; up to {MAX_WAIT_MS} ms)",
+                    after_ms.min(MAX_WAIT_MS)
                 ))
             } else {
                 Ok(())
             }
         };
         let encoded_step = match step {
-            PhoneStep::Tap { x, y, after_ms } => {
+            PhoneStep::Tap { x, y, after_ms, confirm_checkout } => {
                 validate_after(after_ms)?;
                 if !x.is_finite()
                     || !y.is_finite()
@@ -3982,7 +4691,9 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                         "steps[{index}] tap coordinates must be finite values from 0 to 1; no action was sent"
                     ));
                 }
-                action_step(serde_json::json!({"type":"tap","x":x,"y":y}), after_ms)
+                let mut action=serde_json::json!({"type":"tap","x":x,"y":y});
+                if confirm_checkout { action["confirm_checkout"]=true.into(); }
+                action_step(action, after_ms)
             }
             PhoneStep::Longpress {
                 x,
@@ -4034,6 +4745,22 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                     after_ms,
                 )
             }
+            PhoneStep::Pinch {
+                x,
+                y,
+                scale,
+                angle,
+                spread,
+                duration_ms,
+                after_ms,
+            } => {
+                validate_after(after_ms)?;
+                let action = serde_json::json!({"type":"pinch","x":x,"y":y,"scale":scale,
+                    "angle":angle,"spread":spread,"duration_ms":duration_ms});
+                iu_core::pinch::Pinch::parse(&action)
+                    .map_err(|error| format!("steps[{index}] {error}; no action was sent"))?;
+                action_step(action, after_ms)
+            }
             PhoneStep::Swipe {
                 x1,
                 y1,
@@ -4081,9 +4808,23 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                     if [x1, y1, x2, y2].iter().any(Option::is_some) {
                         return Err(format!("steps[{index}] drag needs either points or x1/y1/x2/y2, not both; no action was sent"));
                     }
+                    for point in &points {
+                        if point.at.is_some() == (point.x.is_some() || point.y.is_some())
+                            || point.at.is_none() && (point.x.is_none() || point.y.is_none())
+                        {
+                            return Err(format!("steps[{index}] every drag point needs x and y, or at; no action was sent"));
+                        }
+                    }
+                    if let Some(at) = points.iter().filter_map(|point| point.at.as_ref()).find(|at| !bound.contains(at)) {
+                        return Err(format!("steps[{index}] drag point at {at:?} is not bound by an earlier locate_image step; no action was sent"));
+                    }
+                    let refs = points.iter().any(|point| point.at.is_some());
                     let action = serde_json::json!({"type":"drag","points":points,"hold_ms":hold_ms,"duration_ms":duration_ms});
-                    iu_core::drag::Path::parse(&action)
-                        .map_err(|error| format!("steps[{index}] {error}; no action was sent"))?;
+                    // Bound points are checked by the daemon once they resolve.
+                    if !refs {
+                        iu_core::drag::Path::parse(&action)
+                            .map_err(|error| format!("steps[{index}] {error}; no action was sent"))?;
+                    }
                     action_step(action, after_ms)
                 } else {
                     let (Some(x1), Some(y1), Some(x2), Some(y2)) = (x1, y1, x2, y2) else {
@@ -4129,7 +4870,7 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                 }
                 if !phone_locator_has_condition(&locator) {
                     return Err(format!(
-                        "steps[{index}].locator must include at least one condition; no action was sent"
+                        "steps[{index}].locator needs at least one valid condition of its own (within alone is not a target); no action was sent"
                     ));
                 }
                 let locator = serde_json::to_value(locator).map_err(|error| {
@@ -4146,16 +4887,16 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                 }
                 action_step(action, after_ms)
             }
-            PhoneStep::Type { text, clear, budget_ms, after_ms } => {
+            PhoneStep::Type { text, clear, budget_ms, submit, after_ms } => {
                 validate_after(after_ms)?;
-                let action = TypeParams {text:Some(text), clear:Some(clear), budget_ms,
+                let action = TypeParams {paste:false, text:Some(text), clear:Some(clear), budget_ms, submit,
                     continue_token:None, observe:None}.action()
                     .map_err(|error| format!("steps[{index}] {error}; no action was sent"))?;
                 action_step(action, after_ms)
             }
             PhoneStep::TypeContinue { continue_token, after_ms } => {
                 validate_after(after_ms)?;
-                let action = TypeParams {text:None, clear:None, budget_ms:None,
+                let action = TypeParams {paste:false, text:None, clear:None, budget_ms:None, submit:false,
                     continue_token:Some(continue_token), observe:None}.action()
                     .map_err(|error| format!("steps[{index}] {error}; no action was sent"))?;
                 action_step(action, after_ms)
@@ -4188,9 +4929,9 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
             PhoneStep::Shortcut { name, after_ms } => {
                 validate_after(after_ms)?;
                 let name = name.trim().to_ascii_lowercase();
-                if !matches!(name.as_str(), "home" | "spotlight" | "save_screenshot" | "volume_up" | "volume_down") {
+                if !matches!(name.as_str(), "home" | "spotlight" | "lock" | "switcher" | "save_screenshot" | "volume_up" | "volume_down") {
                     return Err(format!(
-                        "steps[{index}] has unsupported shortcut {name:?}; supported: home, spotlight, save_screenshot, volume_up, volume_down; no action was sent"
+                        "steps[{index}] has unsupported shortcut {name:?}; supported: home, spotlight, lock, switcher, save_screenshot, volume_up, volume_down; no action was sent"
                     ));
                 }
                 action_step(serde_json::json!({"type":"shortcut","name":name}), after_ms)
@@ -4387,6 +5128,30 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                 }
                 action_step(request, after_ms)
             }
+            PhoneStep::SetValue { element, snapshot, value, after_ms } => {
+                validate_after(after_ms)?;
+                if snapshot.trim().is_empty() || snapshot.chars().count() > 200 {
+                    return Err(format!(
+                        "steps[{index}] set_value needs the snapshot token from phone_elements; no action was sent"
+                    ));
+                }
+                if value.chars().count() > 1_000 {
+                    return Err(format!(
+                        "steps[{index}] set_value value exceeds 1000 characters; use type for longer text; no action was sent"
+                    ));
+                }
+                // The daemon refuses a password field before any write: MCP
+                // keeps passwords on phone_login and the private hold (#471).
+                action_step(
+                    serde_json::json!({"type":"set_value","element":element,"snapshot":snapshot,
+                        "value":value,"refuse_secure":true}),
+                    after_ms,
+                )
+            }
+            PhoneStep::KeyboardDismissOnly { after_ms } => {
+                validate_after(after_ms)?;
+                action_step(serde_json::json!({"type":"keyboard_dismiss_only"}), after_ms)
+            }
             PhoneStep::WaitFor {
                 expect,
                 timeout_ms,
@@ -4459,6 +5224,34 @@ pub(crate) fn phone_steps_request(steps: Vec<PhoneStep>) -> Result<serde_json::V
                     "poll_ms": poll_ms
                 })
             }
+            PhoneStep::AssertImage { expect } => {
+                expect.validate().map_err(|hint|format!("steps[{index}]: {hint}; no action was sent"))?;
+                serde_json::json!({"kind":"assert_image","expect":expect})
+            }
+            PhoneStep::LocateImage { expect, bind, count } => {
+                expect.validate().map_err(|hint|format!("steps[{index}]: {hint}; no action was sent"))?;
+                match (&bind, count) {
+                    (Some(bind), None | Some(1)) => {
+                        if !valid_bind_name(bind) {
+                            return Err(format!("steps[{index}].bind must be 1-64 ASCII letters, digits, '-' or '_'; no action was sent"));
+                        }
+                        bound.push(bind.clone());
+                    }
+                    (None, Some(1..=8)) => {}
+                    _ => return Err(format!("steps[{index}] locate_image needs bind (one target) or count 1..8 (a check), not both; no action was sent")),
+                }
+                let mut step = serde_json::json!({"kind":"locate_image","expect":expect});
+                if let Some(bind) = bind { step["bind"] = bind.into(); }
+                if let Some(count) = count { step["count"] = count.into(); }
+                step
+            }
+            PhoneStep::TapAt { at, after_ms } => {
+                validate_after(after_ms)?;
+                if !bound.contains(&at) {
+                    return Err(format!("steps[{index}] tap_at {at:?} is not bound by an earlier locate_image step; no action was sent"));
+                }
+                action_step(serde_json::json!({"type":"tap","at":at}), after_ms)
+            }
             PhoneStep::Pause { ms } => {
                 if ms == 0 || ms > MAX_AFTER_MS {
                     return Err(format!(
@@ -4502,7 +5295,7 @@ fn with_structure(
             || json.get("steps").and_then(serde_json::Value::as_array).is_some_and(|steps|
                 steps.iter().any(|step| step.pointer("/system_capture/requested").and_then(serde_json::Value::as_bool) == Some(true)));
         if capture_requested {
-            result.content.insert(0, Content::text("System screenshot requested; saving to Photos is not independently verified. If a full-screen preview is open, inspect it and save that existing image with Done/Save to Photos. Check Photos or its picker; do not take another screenshot to finish the pending save."));
+            result.content.insert(0, ContentBlock::text("System screenshot requested; saving to Photos is not independently verified. If a full-screen preview is open, inspect it and save that existing image with Done/Save to Photos. Check Photos or its picker; do not take another screenshot to finish the pending save."));
         }
         result.structured_content = Some(json);
     }
@@ -4515,9 +5308,9 @@ fn with_structure(
 fn flow_run_result(summary: serde_json::Value, is_error: bool) -> CallToolResult {
     let text = crate::compact::flow_run(&summary).unwrap_or_else(|| summary.to_string());
     let mut result = if is_error {
-        CallToolResult::error(vec![Content::text(text)])
+        CallToolResult::error(vec![ContentBlock::text(text)])
     } else {
-        CallToolResult::success(vec![Content::text(text)])
+        CallToolResult::success(vec![ContentBlock::text(text)])
     };
     result.structured_content = Some(summary);
     result
@@ -4527,7 +5320,7 @@ fn flow_run_result(summary: serde_json::Value, is_error: bool) -> CallToolResult
 /// on. Never says "not sent": that is a claim about the phone we cannot make
 /// once the request left this process.
 fn unknown_action_result(reason: &str, detail: String) -> CallToolResult {
-    let mut result = CallToolResult::error(vec![Content::text(format!(
+    let mut result = CallToolResult::error(vec![ContentBlock::text(format!(
         "outcome unknown: {detail} Do NOT resend automatically — check phone_elements or \
          phone_screenshot to see whether it took effect."
     ))]);
@@ -4544,7 +5337,7 @@ fn unknown_action_result(reason: &str, detail: String) -> CallToolResult {
 /// A mutation this process refused before anything left it. Here — and only
 /// here — re-sending is known to be safe, because nothing was sent.
 fn not_sent_result(reason: &str, detail: String) -> CallToolResult {
-    let mut result = CallToolResult::error(vec![Content::text(detail)]);
+    let mut result = CallToolResult::error(vec![ContentBlock::text(detail)]);
     result.structured_content = Some(serde_json::json!({
         "ok": false,
         "error": reason,
@@ -4581,7 +5374,7 @@ fn daemon_action_result(
         } else {
             plain_success.to_string()
         };
-        return with_structure(CallToolResult::success(vec![Content::text(text)]), response);
+        return with_structure(CallToolResult::success(vec![ContentBlock::text(text)]), response);
     }
     // A refusal the daemon spelled out keeps its own fields — it knows what
     // happened and said so. "Spelled out" means a body that explicitly says
@@ -4592,7 +5385,7 @@ fn daemon_action_result(
     // Shared with the batch entry point so both agree on what counts.
     if response.explicit_refusal() {
         return with_structure(
-            CallToolResult::error(vec![Content::text(response.failure_summary())]),
+            CallToolResult::error(vec![ContentBlock::text(response.failure_summary())]),
             response,
         );
     }
@@ -4628,7 +5421,7 @@ fn daemon_action_result(
 fn daemon_read_result(response: &crate::client::DaemonResponse) -> CallToolResult {
     if !response.ok() {
         return with_structure(
-            CallToolResult::error(vec![Content::text(response.failure_summary())]),
+            CallToolResult::error(vec![ContentBlock::text(response.failure_summary())]),
             response,
         );
     }
@@ -4636,14 +5429,14 @@ fn daemon_read_result(response: &crate::client::DaemonResponse) -> CallToolResul
     // or a scalar is not this endpoint's shape, and attaching it would emit
     // something the protocol does not allow.
     if !response.json.as_ref().is_some_and(serde_json::Value::is_object) {
-        return CallToolResult::error(vec![Content::text(format!(
+        return CallToolResult::error(vec![ContentBlock::text(format!(
             "the daemon answered {} but the body was not a JSON object: {}",
             response.status,
             response.preview()
         ))]);
     }
     with_structure(
-        CallToolResult::success(vec![Content::text(response.preview())]),
+        CallToolResult::success(vec![ContentBlock::text(response.preview())]),
         response,
     )
 }
@@ -4668,9 +5461,9 @@ fn list_result(
                     == Some("app_changed") =>
         {
             let result = if response.ok() {
-                CallToolResult::success(vec![Content::text(text)])
+                CallToolResult::success(vec![ContentBlock::text(text)])
             } else {
-                CallToolResult::error(vec![Content::text(text)])
+                CallToolResult::error(vec![ContentBlock::text(text)])
             };
             with_structure(result, response)
         }
@@ -4687,7 +5480,7 @@ fn rendered_result(
 ) -> CallToolResult {
     if response.confirms_action() {
         if let Some(text) = response.json.as_ref().and_then(render) {
-            return with_structure(CallToolResult::success(vec![Content::text(text)]), response);
+            return with_structure(CallToolResult::success(vec![ContentBlock::text(text)]), response);
         }
     }
     daemon_read_result(response)
@@ -4791,6 +5584,63 @@ mod tests {
     }
 
     #[test]
+    fn submit_is_opt_in_and_takes_one_line_of_new_text() {
+        let encode = |value| serde_json::from_value::<TypeParams>(value).unwrap().action();
+        assert_eq!(encode(serde_json::json!({"text":"hi","submit":true})).unwrap(),
+            serde_json::json!({"type":"text","text":"hi","submit":true}));
+        // Callers that do not ask for it send exactly what they always did.
+        for plain in [serde_json::json!({"text":"hi"}), serde_json::json!({"text":"hi","submit":false})] {
+            assert_eq!(encode(plain).unwrap(), serde_json::json!({"type":"text","text":"hi"}));
+        }
+        for bad in [
+            serde_json::json!({"text":"","submit":true}),
+            serde_json::json!({"text":"a\nb","submit":true}),
+            serde_json::json!({"text":"a","paste":true,"submit":true}),
+            serde_json::json!({"continue_token":"a".repeat(64),"submit":true}),
+        ] {
+            assert!(encode(bad.clone()).is_err(), "{bad}");
+        }
+        let step = |value| phone_steps_request(vec![serde_json::from_value::<PhoneStep>(value).unwrap()]);
+        assert_eq!(step(serde_json::json!({"kind":"type","text":"hi","submit":true})).unwrap()["steps"][0]["action"]["submit"], true);
+        assert!(step(serde_json::json!({"kind":"type","text":"hi"})).unwrap()["steps"][0]["action"].get("submit").is_none());
+    }
+
+    #[test]
+    fn submit_is_not_sent_to_a_daemon_that_would_ignore_it() {
+        // The scripted daemon answers one request: the capabilities read. A
+        // second one (the action) would fail as a transport error instead.
+        let (url, task) = scripted_daemon("200 OK", br#"{"supported":{"batch_actions":["text"]}}"#.to_vec());
+        let params = serde_json::from_value(serde_json::json!({"text":"hi","submit":true,"observe":false})).unwrap();
+        let result = block(handler_for(&url).phone_type(Parameters(params)));
+        task.join().unwrap();
+        let body = result.structured_content.unwrap();
+        assert_eq!(body["error"], "submit_unsupported", "{body}");
+        assert_eq!(body["outcome"], "not_sent");
+        assert_eq!(body["retry_safe"], true);
+    }
+
+    #[test]
+    fn pinch_steps_default_the_centre_and_refuse_a_scale_that_zooms_nothing() {
+        let encode = |v| phone_steps_request(vec![serde_json::from_value::<PhoneStep>(v).unwrap()]);
+        let request = encode(serde_json::json!({"kind":"pinch","scale":0.7})).unwrap();
+        let action = &request["steps"][0]["action"];
+        assert_eq!(action["type"], "pinch");
+        assert_eq!(action["x"], 0.5);
+        assert_eq!(action["y"], 0.5);
+        assert_eq!(action["scale"], 0.7);
+        assert_eq!(action["duration_ms"], 500);
+        for bad in [
+            serde_json::json!({"kind":"pinch","scale":1.0}),
+            serde_json::json!({"kind":"pinch","scale":9}),
+            serde_json::json!({"kind":"pinch","scale":1.4,"x":1.5}),
+            serde_json::json!({"kind":"pinch","scale":1.4,"duration_ms":10000}),
+        ] {
+            assert!(encode(bad).is_err());
+        }
+        assert!(serde_json::from_value::<PhoneStep>(serde_json::json!({"kind":"pinch"})).is_err());
+    }
+
+    #[test]
     fn multi_hold_steps_validate_all_fingers_before_dispatch() {
         let encode = |v| phone_steps_request(vec![serde_json::from_value::<PhoneStep>(v).unwrap()]);
         let action = serde_json::json!({"kind":"multi_longpress", "points":[
@@ -4821,8 +5671,8 @@ mod tests {
 
     fn image_verdict_result() -> CallToolResult {
         let mut result = CallToolResult::error(vec![
-            Content::text("Screenshot after failure · retry_safe:true"),
-            Content::image("cG5n", "image/png"),
+            ContentBlock::text("Screenshot after failure · retry_safe:true"),
+            ContentBlock::image("cG5n", "image/png"),
         ]);
         result.structured_content = Some(serde_json::json!({
             "ok": false, "error": "x", "outcome": "not_sent",
@@ -4840,7 +5690,7 @@ mod tests {
         );
         let mut expected = shaped.clone();
         expected.structured_content = None;
-        expected.content.push(Content::text(
+        expected.content.push(ContentBlock::text(
             "ok:false error:\"x\" outcome:\"not_sent\" retry_safe:true hint:\"try again\"",
         ));
         let adapted = keep_codex_images(shaped, is_codex_client("codex-mcp-client"));
@@ -4898,14 +5748,14 @@ mod tests {
     fn codex_image_device_text_does_not_suppress_verdict() {
         for mode in [StructuredMode::Slim, StructuredMode::Full] {
             let mut result = CallToolResult::success(vec![
-                Content::text("#0 [StaticText] \"Status ok:true now\""),
-                Content::image("cG5n", "image/png"),
+                ContentBlock::text("#0 [StaticText] \"Status ok:true now\""),
+                ContentBlock::image("cG5n", "image/png"),
             ]);
             result.structured_content = Some(serde_json::json!({"ok": true}));
             let shaped = finish_result("phone_screenshot", result, mode);
             let mut expected = shaped.clone();
             expected.structured_content = None;
-            expected.content.push(Content::text("ok:true"));
+            expected.content.push(ContentBlock::text("ok:true"));
             let adapted = keep_codex_images(shaped, true);
             assert_eq!(
                 serde_json::to_vec(&adapted).unwrap(),
@@ -5041,6 +5891,56 @@ mod tests {
         (format!("http://{address}"), task)
     }
 
+    fn scripted_daemon_capturing_body(
+        status: &str,
+        body: Vec<u8>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<String>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let status = status.to_string();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_slot = captured.clone();
+        let task = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).ok();
+                        stream
+                            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                            .ok();
+                        stream
+                            .set_write_timeout(Some(std::time::Duration::from_secs(10)))
+                            .ok();
+                        let mut request = [0_u8; 8_192];
+                        let n = stream.read(&mut request).unwrap_or(0);
+                        let raw = String::from_utf8_lossy(&request[..n]);
+                        let req_body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                        *captured_slot.lock().unwrap() = req_body.to_string();
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&body);
+                        return;
+                    }
+                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        (format!("http://{address}"), captured, task)
+    }
+
     #[test]
     fn volume_shortcuts_are_sent_to_the_selected_daemon() {
         for name in ["volume_up", "volume_down"] {
@@ -5131,6 +6031,20 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn reconnect_budget_includes_stalled_transition() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let handler = handler_for(&format!("http://{}", listener.local_addr().unwrap()));
+        let result = tokio::time::timeout(std::time::Duration::from_secs(4),
+            handler.reconnect_wait(ReconnectParams { wait_secs: Some(1) }, None))
+            .await.expect("transition exceeded wait budget");
+        assert_eq!(result.is_error, Some(true));
+        assert!(format!("{result:?}").contains("unconfirmed"));
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_ok());
+        assert!(listener.accept().is_err(), "duplicate transition");
+    }
+
     fn handler_for(url: &str) -> PhoneHandler {
         PhoneHandler::new(DaemonClient::new(url.to_string(), None))
     }
@@ -5170,6 +6084,7 @@ mod tests {
             x: 0.5,
             y: 0.5,
             observe: Some(true),
+            confirm_checkout: false,
         })));
         task.join().unwrap();
 
@@ -5203,7 +6118,7 @@ mod tests {
             "hint":"The element did not supply a complete AX attribute; do not infer empty or null.","value":"PREVIEW"});
         let (url,task)=scripted_daemon("501 Not Implemented",body.to_string().into_bytes());
         let result=block(handler_for(&url).phone_read_value(Parameters(ReadValueParams {
-            identifier:Some("field-a".into()),label:None,kind:None,max_utf16:None,
+            identifier:Some("field-a".into()),..Default::default()
         })));
         task.join().unwrap();
         for mode in [StructuredMode::Full,StructuredMode::Slim,StructuredMode::Off] {
@@ -5242,6 +6157,38 @@ mod tests {
         assert_eq!(request["steps"][0]["action"]["name"], "save_screenshot");
     }
 
+    #[test]
+    fn lock_shortcut_accepted_by_tool_and_batch_validation() {
+        let (url, task) = scripted_daemon("200 OK", br#"{"ok":true,"transport":"runner"}"#.to_vec());
+        let result = block(handler_for(&url).phone_shortcut(Parameters(ShortcutParams {
+            name: "lock".into(),
+            observe: Some(false),
+        })));
+        task.join().unwrap();
+        assert_ne!(result.is_error, Some(true));
+
+        let step: PhoneStep =
+            serde_json::from_value(serde_json::json!({"kind":"shortcut","name":"lock"})).unwrap();
+        let request = phone_steps_request(vec![step]).unwrap();
+        assert_eq!(request["steps"][0]["action"]["name"], "lock");
+
+        let (url, seen_body, task) = scripted_daemon_capturing_body(
+            "200 OK",
+            br#"{"ok":true,"completed":2,"applied_actions":1,"steps":[{"index":0,"kind":"action","ok":true},{"index":1,"kind":"pause","ok":true}]}"#.to_vec(),
+        );
+        let result = block(handler_for(&url).phone_run_steps(Parameters(RunStepsParams {
+            steps: vec![
+                serde_json::from_value(serde_json::json!({"kind":"shortcut","name":" LOCK "})).unwrap(),
+                serde_json::from_value(serde_json::json!({"kind":"pause","ms":50})).unwrap(),
+            ],
+            observe: None,
+        })));
+        task.join().unwrap();
+        assert_ne!(result.is_error, Some(true));
+        let sent: serde_json::Value = serde_json::from_str(&seen_body.lock().unwrap()).unwrap();
+        assert!(sent.get("observe").is_none(), "terminal lock batch should not default observe=true: {sent}");
+    }
+
     /// With `observe:false` the result stays the short string callers
     /// already parse, and the request must not have asked for a delta.
     #[test]
@@ -5256,11 +6203,53 @@ mod tests {
             x: 0.5,
             y: 0.5,
             observe: Some(false),
+            confirm_checkout: false,
         })));
         task.join().unwrap();
 
         assert_ne!(result.is_error, Some(true));
         assert_eq!(text_of(&result), "ok");
+    }
+
+    #[test]
+    fn the_known_auth_rate_limit_is_not_an_unknown_action_or_batch() {
+        for batch in [false, true] {
+            let (url, task) = scripted_daemon("429 Too Many Requests", b"too many attempts".to_vec());
+            let handler = handler_for(&url);
+            let result = if batch {
+                block(handler.phone_run_steps(Parameters(serde_json::from_value(serde_json::json!({
+                    "steps":[{"kind":"tap","x":0.5,"y":0.5}]
+                })).unwrap())))
+            } else {
+                block(handler.phone_tap(Parameters(TapParams { x:0.5, y:0.5, observe:None, confirm_checkout:false })))
+            };
+            task.join().unwrap();
+            let value = result.structured_content.unwrap();
+            assert_eq!(value["error"], "auth_rate_limited");
+            assert_eq!(value["outcome"], "not_sent");
+            assert_eq!(value["retry_safe"], true);
+        }
+    }
+
+    #[test]
+    fn an_unrecognized_429_body_does_not_authorize_replay() {
+        for body in [b"upstream error".to_vec(), br#"{"ok":false,"error":"outcome_unknown","outcome":"unknown","retry_safe":false}"#.to_vec()] {
+            let (url, task) = scripted_daemon("429 Too Many Requests", body);
+            let result = block(handler_for(&url).phone_tap(Parameters(TapParams { x:0.5, y:0.5, observe:None, confirm_checkout:false })));
+            task.join().unwrap();
+            assert_eq!(result.structured_content.unwrap()["retry_safe"], false);
+        }
+    }
+
+    #[test]
+    fn apps_query_can_be_omitted_to_list_installed_apps() {
+        let params: AppsParams = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(params.query.is_empty());
+        let (url, task) = scripted_daemon("200 OK", br#"{"apps":[{"bundle":"com.example.notes","name":"Notes"}]}"#.to_vec());
+        let result = block(handler_for(&url).phone_apps(Parameters(params)));
+        task.join().unwrap();
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(result.structured_content.unwrap()["apps"][0]["bundle"], "com.example.notes");
     }
 
     /// A refusal must arrive with the fields a caller decides on, not as prose.
@@ -5276,6 +6265,7 @@ mod tests {
             x: 0.5,
             y: 0.5,
             observe: None,
+            confirm_checkout: false,
         })));
         task.join().unwrap();
 
@@ -5310,6 +6300,7 @@ mod tests {
                 x: 0.5,
                 y: 0.5,
                 after_ms: 0,
+                confirm_checkout: false,
             }],
             observe: None,
         })));
@@ -5366,7 +6357,7 @@ mod tests {
         let (url,task)=scripted_daemon("502 Bad Gateway",body.to_string().into_bytes());
         let handler=handler_for(&url);
         let result=block(handler.phone_run_steps(Parameters(RunStepsParams{
-            steps:vec![PhoneStep::Type{text:"new".into(),clear:false,budget_ms:None,after_ms:0}],
+            steps:vec![PhoneStep::Type{text:"new".into(),clear:false,budget_ms:None,submit:false,after_ms:0}],
             observe:Some(false)})));
         task.join().unwrap();
         let text=text_of(&result);
@@ -5378,14 +6369,42 @@ mod tests {
     }
 
     #[test]
+    fn paste_is_a_distinct_opt_in_without_typing_fallback() {
+        let action = |value| serde_json::from_value::<TypeParams>(value).unwrap().action();
+        assert_eq!(action(serde_json::json!({"text":"山东路","paste":true})).unwrap()["type"], "paste");
+        assert_eq!(action(serde_json::json!({"text":"山东路"})).unwrap()["type"], "text");
+        assert!(action(serde_json::json!({"text":"a","paste":true,"clear":true})).is_err());
+        assert!(action(serde_json::json!({"text":"a\n","paste":true})).is_err());
+    }
+
+    #[test]
+    fn paste_verification_survives_text_only_clients_without_field_contents() {
+        let body = serde_json::json!({"ok": true, "verification": {
+            "scope": "element_value", "verified": true, "reason": "pasted_value",
+            "redrawn": true, "application_commit": "not_verified"
+        }});
+        let (url, task) = scripted_daemon("200 OK", body.to_string().into_bytes());
+        let params = serde_json::from_value(serde_json::json!({
+            "text":"private fixture", "paste":true, "observe":false
+        })).unwrap();
+        let result = block(handler_for(&url).phone_type(Parameters(params)));
+        task.join().unwrap();
+        let slim = finish_result("phone_type", result.clone(), StructuredMode::Slim);
+        assert_eq!(slim.structured_content.unwrap()["verification"]["redrawn"], true);
+        let plain = text_of(&finish_result("phone_type", result, StructuredMode::Off));
+        assert!(plain.contains("redrawn") && plain.contains("unverified"));
+        assert!(!plain.contains("private fixture"));
+    }
+
+    #[test]
     fn a_partially_typed_text_reaches_the_model_with_its_counts() {
         let (url, task) = scripted_daemon("502 Bad Gateway", partial_text_body(serde_json::json!({})));
         let handler = handler_for(&url);
         // The request stays small (the scripted daemon reads one 8 KiB
         // buffer); the answer is what is under test.
         let result = block(handler.phone_type(Parameters(TypeParams {
-            text: Some("x".repeat(600)),
-            continue_token: None, budget_ms: None, clear: None,
+            paste: false, text: Some("x".repeat(600)),
+            continue_token: None, budget_ms: None, clear: None, submit: false,
             observe: Some(false),
         })));
         task.join().unwrap();
@@ -5415,6 +6434,7 @@ mod tests {
                 text: "x".repeat(600),
                 clear: false,
                 budget_ms: None,
+                submit: false,
                 after_ms: 0,
             }],
             observe: Some(false),
@@ -5446,6 +6466,7 @@ mod tests {
             x: 0.5,
             y: 0.5,
             observe: None,
+            confirm_checkout: false,
         })));
         task.join().unwrap();
 
@@ -5478,6 +6499,7 @@ mod tests {
                 x: 0.5,
                 y: 0.5,
                 observe: None,
+                confirm_checkout: false,
             })));
             task.join().unwrap();
 
@@ -5638,7 +6660,7 @@ mod tests {
 
     /// The tools that only read: no phone input, no outward-facing writes.
     /// `IPHONE_USE_MCP_TOOLS=readonly` exposes exactly these.
-    const READ_ONLY_TOOLS: [&str; 17] = [
+    const READ_ONLY_TOOLS: [&str; 18] = [
         "phone_apps",
         "phone_capabilities",
         "phone_crashes",
@@ -5649,6 +6671,7 @@ mod tests {
         "phone_home_layout",
         "phone_instances",
         "phone_metrics",
+        "phone_ocr",
         "phone_read_value",
         "phone_run_trace",
         "phone_screen",
@@ -5839,6 +6862,62 @@ mod tests {
             .is_some());
     }
 
+    /// `core` is the whole driving surface minus the six developer tools;
+    /// a hidden one is refused with a message that names the setting.
+    #[test]
+    fn the_core_profile_hides_only_the_developer_tools() {
+        let (profile, warnings) = ToolProfile::parse(Some("core"));
+        assert_eq!(profile, ToolProfile::Core);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let all = listed_names(&ToolProfile::All);
+        let core = listed_names(&profile);
+        assert_eq!(core.len(), all.len() - DEVELOPER_TOOLS.len());
+        for name in DEVELOPER_TOOLS {
+            assert!(all.contains(&name.to_string()), "{name} is not a tool");
+            assert!(!core.contains(&name.to_string()), "{name} listed under core");
+            let text = text_of(&profile.refusal(name).expect("hidden"));
+            assert!(text.contains("IPHONE_USE_MCP_TOOLS=core"), "{text}");
+        }
+        for name in ["phone_run_steps", "phone_screenshot", "phone_flow_publish", "phone_screen_frame"] {
+            assert!(core.contains(&name.to_string()), "{name} missing from core");
+            assert!(profile.refusal(name).is_none());
+        }
+    }
+
+    /// The generated schema's `Option<T>` noise and repeated property
+    /// objects are gone from what a client is handed; the `instance`
+    /// parameter is short.
+    #[test]
+    fn listed_schemas_are_compact() {
+        assert_eq!(error_mode(StructuredMode::Slim, true, true), StructuredMode::Full);
+        assert_eq!(error_mode(StructuredMode::Slim, true, false), StructuredMode::Slim);
+        assert_eq!(error_mode(StructuredMode::Off, true, true), StructuredMode::Off);
+        let tools = listed_tools(&ToolProfile::All);
+        let wire = serde_json::to_string(&tools).unwrap();
+        assert!(!wire.contains("\"default\":null"), "null defaults survived");
+        assert!(!wire.contains(",\"null\"]"), "nullable type arrays survived");
+        assert!(!wire.contains("```"), "a doctest fence survived");
+        let run_steps = tools.iter().find(|t| t.name == "phone_run_steps").unwrap();
+        let defs = run_steps.input_schema["$defs"].as_object().unwrap();
+        assert!(defs.contains_key("after_ms"), "after_ms was not hoisted: {:?}", defs.keys());
+        let text = serde_json::to_string(&run_steps.input_schema).unwrap();
+        assert!(text.matches("\"$ref\":\"#/$defs/after_ms\"").count() >= 10, "{text}");
+        let tap = tools.iter().find(|t| t.name == "phone_tap").unwrap();
+        assert_eq!(tap.input_schema["properties"]["instance"]["description"], "daemon instance name");
+        assert_eq!(tap.input_schema["properties"]["detail"]["type"], "boolean");
+        assert_eq!(tap.input_schema["properties"]["observe"]["type"], "boolean");
+        let elements = tools.iter().find(|t| t.name == "phone_elements").unwrap();
+        // `Option<ElementSelector>` keeps its `$ref` and description, not the null arm.
+        let selector = &elements.input_schema["properties"]["selector"];
+        assert!(selector.get("anyOf").is_none(), "{selector}");
+        assert_eq!(selector["$ref"], "#/$defs/ElementSelector");
+        assert!(selector["description"].is_string());
+        for tool in &tools {
+            let description = tool.description.as_deref().unwrap_or_default();
+            assert!(description.len() <= 600, "{} description is {} chars", tool.name, description.len());
+        }
+    }
+
     #[test]
     fn phone_elements_passes_query_and_limit_through() {
         use crate::client::elements_path;
@@ -5911,7 +6990,7 @@ mod tests {
                 via: None,
                 if_present: false,
                 locator: PhoneElementLocator {
-                    label_contains: None,
+                    label_contains: None, value_contains: None, within: None,
                     label: None,
                     identifier: Some("search-field".to_string()),
                     kind: Some("TextField".to_string()),
@@ -5926,7 +7005,7 @@ mod tests {
                 expect: PhoneUiExpectation {
                     application: Some("聚焦".to_string()),
                     present: vec![PhoneElementLocator {
-                        label_contains: None,
+                        label_contains: None, value_contains: None, within: None,
                         label: Some("搜索".to_string()),
                         identifier: None,
                         kind: Some("TextField".to_string()),
@@ -6046,7 +7125,7 @@ mod tests {
                 after_ms: 0,
             },
             PhoneStep::Shortcut {
-                name: "switcher".to_string(),
+                name: "app_switcher".to_string(),
                 after_ms: 0,
             },
         ])
@@ -6186,6 +7265,7 @@ mod tests {
             text: "字".repeat(n),
             clear: false,
             budget_ms: None,
+            submit: false,
             after_ms: 0,
         };
         assert!(phone_steps_request(vec![long(MAX_TEXT_CHARS)]).is_ok());
@@ -6234,6 +7314,102 @@ mod tests {
     }
 
     #[test]
+    fn set_value_and_keyboard_dismiss_only_are_batch_steps() {
+        let steps: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([
+            {"kind":"set_value","element":4,"snapshot":"snap-1","value":"東京 2026","after_ms":100},
+            {"kind":"keyboard_dismiss_only"}
+        ]))
+        .unwrap();
+        let request = phone_steps_request(steps).unwrap();
+        let set = &request["steps"][0]["action"];
+        assert_eq!(set["type"], "set_value");
+        assert_eq!(set["element"], 4);
+        assert_eq!(set["snapshot"], "snap-1");
+        assert_eq!(set["value"], "東京 2026");
+        // Always asks the daemon to refuse a password field (#471).
+        assert_eq!(set["refuse_secure"], true);
+        assert_eq!(request["steps"][0]["after_ms"], 100);
+        assert_eq!(request["steps"][1]["action"], serde_json::json!({"type":"keyboard_dismiss_only"}));
+        assert!(batch_has_set_value(&request));
+        // "" clears the field and is valid.
+        let clear: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([
+            {"kind":"set_value","element":0,"snapshot":"s","value":""}])).unwrap();
+        assert!(phone_steps_request(clear).is_ok());
+        for bad in [
+            serde_json::json!({"kind":"set_value","element":1,"snapshot":" ","value":"x"}),
+            serde_json::json!({"kind":"set_value","element":1,"snapshot":"s","value":"x".repeat(1001)}),
+            serde_json::json!({"kind":"set_value","element":1,"snapshot":"s","value":"x","after_ms":3001}),
+        ] {
+            let steps: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([bad])).unwrap();
+            assert!(phone_steps_request(steps).unwrap_err().contains("no action was sent"));
+        }
+        // The caller cannot switch the refusal off or name a different target shape.
+        for bad in [
+            serde_json::json!({"kind":"set_value","element":1,"snapshot":"s","value":"x","refuse_secure":false}),
+            serde_json::json!({"kind":"set_value","element":-1,"snapshot":"s","value":"x"}),
+            serde_json::json!({"kind":"set_value","snapshot":"s","value":"x"}),
+            serde_json::json!({"kind":"keyboard_dismiss_only","name":"done"}),
+        ] {
+            assert!(serde_json::from_value::<Vec<PhoneStep>>(serde_json::json!([bad])).is_err());
+        }
+        let tap: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([{"kind":"keyboard_dismiss_only"}])).unwrap();
+        assert!(!batch_has_set_value(&phone_steps_request(tap).unwrap()));
+    }
+
+    #[test]
+    fn a_long_after_ms_is_refused_with_the_wait_to_use_instead() {
+        for step in [
+            serde_json::json!({"kind":"launch_app","bundle":"jp.example.bank","after_ms":8000}),
+            serde_json::json!({"kind":"tap","x":0.5,"y":0.5,"after_ms":45000}),
+        ] {
+            let steps: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([step])).unwrap();
+            let error = phone_steps_request(steps).unwrap_err();
+            assert!(error.contains("no action was sent") && error.contains("\"kind\":\"wait_for\""), "{error}");
+        }
+    }
+
+    #[test]
+    fn set_value_is_refused_outside_phone_run_steps() {
+        assert!(refuse_batch_only_step(&serde_json::json!({"kind":"set_value","element":1,"snapshot":"s","value":"x"})).is_err());
+        assert!(refuse_batch_only_step(&serde_json::json!({"kind":"keyboard_dismiss_only"})).is_ok());
+        assert!(refuse_batch_only_step(&serde_json::json!({"kind":"tap_locator","locator":{"label":"Save"}})).is_ok());
+    }
+
+    #[test]
+    fn set_value_needs_a_daemon_that_advertises_the_secure_refusal() {
+        assert!(refuses_secure_set_value(&serde_json::json!({"supported":{"set_value_refuse_secure":true}})));
+        for old in [
+            serde_json::json!({"supported":{"batch_actions":["set_value"]}}),
+            serde_json::json!({"supported":{"set_value_refuse_secure":"true"}}),
+            serde_json::json!({}),
+        ] {
+            assert!(!refuses_secure_set_value(&old), "{old}");
+        }
+    }
+
+    #[test]
+    fn key_and_bundle_id_are_aliases_for_name_and_bundle() {
+        let steps: Vec<PhoneStep> = serde_json::from_value(serde_json::json!([
+            {"kind":"key","key":"return"},
+            {"kind":"launch_app","bundle_id":"com.apple.Preferences"}
+        ]))
+        .unwrap();
+        let request = phone_steps_request(steps).unwrap();
+        assert_eq!(request["steps"][0]["action"], serde_json::json!({"type":"key","name":"return"}));
+        assert_eq!(request["steps"][1]["action"]["bundle"], "com.apple.Preferences");
+        let params: KeyParams = serde_json::from_value(serde_json::json!({"key":"tab"})).unwrap();
+        assert_eq!(params.name, "tab");
+        // Both spellings at once is ambiguous and refused.
+        for both in [
+            serde_json::json!([{"kind":"key","key":"return","name":"tab"}]),
+            serde_json::json!([{"kind":"launch_app","bundle":"a.b","bundle_id":"c.d"}]),
+        ] {
+            assert!(serde_json::from_value::<Vec<PhoneStep>>(both).is_err());
+        }
+        assert!(serde_json::from_value::<KeyParams>(serde_json::json!({"key":"tab","name":"up"})).is_err());
+    }
+
+    #[test]
     fn wait_index_is_bounded_and_cannot_be_used_as_an_action_locator() {
         let steps:Vec<PhoneStep>=serde_json::from_value(serde_json::json!([{"kind":"wait_for","expect":{"present":[{"label_contains":"Save","index":2}]},"timeout_ms":0}])).unwrap();
         let body = phone_steps_request(steps).unwrap();
@@ -6252,6 +7428,28 @@ mod tests {
         assert!(phone_steps_request(steps).is_err());
         let action = serde_json::json!([{"kind":"tap_locator","locator":{"label_contains":"Save","index":1}}]);
         assert!(serde_json::from_value::<Vec<PhoneStep>>(action).is_err());
+    }
+
+    #[test]
+    fn value_contains_and_within_reach_the_daemon_and_cannot_stand_alone() {
+        let encode = |locator: serde_json::Value| -> Result<serde_json::Value, String> {
+            let steps = serde_json::json!([{"kind":"tap_locator","locator":locator},
+                {"kind":"wait_for","expect":{"present":[locator]},"timeout_ms":0}]);
+            let steps: Vec<PhoneStep> = serde_json::from_value(steps).map_err(|error| error.to_string())?;
+            phone_steps_request(steps)
+        };
+        let locator = serde_json::json!({"label":"Delete","value_contains":"50%","within":{"kind":"Cell","label":"Alice"}});
+        let body = encode(locator.clone()).unwrap();
+        assert_eq!(body["steps"][0]["action"]["locator"], locator);
+        assert_eq!(body["steps"][1]["expect"]["present"][0], locator);
+        for bad in [
+            serde_json::json!({"within":{"kind":"Cell"}}),
+            serde_json::json!({"label":"Delete","within":{}}),
+            serde_json::json!({"label":"Delete","value_contains":""}),
+            serde_json::json!({"label":"Delete","within":{"kind":"Cell","within":{"kind":"Table"}}}),
+        ] {
+            assert!(encode(bad.clone()).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -6319,7 +7517,7 @@ mod tests {
             expect: PhoneUiExpectation {
                 application: None,
                 present: vec![PhoneElementLocator {
-                    label_contains: None,
+                    label_contains: None, value_contains: None, within: None,
                     label: None,
                     identifier: None,
                     kind: None,
@@ -6338,6 +7536,14 @@ mod tests {
         }])
         .unwrap_err();
         assert!(empty_locator.contains("empty element locator"));
+    }
+
+    #[test]
+    fn observer_allows_only_explicit_reads() {
+        assert!(observer_read("phone_status") && observer_read("phone_elements"));
+        for name in ["phone_tap", "phone_reconnect", "phone_release_owner", "phone_request_control", "future_tool"] {
+            assert!(!observer_read(name));
+        }
     }
 
     #[test]
@@ -6428,9 +7634,9 @@ mod tests {
         assert!(!reconnect_on_use("phone_flow_run", args(serde_json::json!({"id": "Not A Flow"})).as_ref()));
         assert!(reconnect_on_use("phone_elements", None));
         assert!(!may_reconnect_for_use(&status(serde_json::json!({"screen_private_secs": 30})), "me"));
-        let refused = CallToolResult::error(vec![Content::text(r#"{"ok":false,"error":"released","reconnecting":false}"#)]);
+        let refused = CallToolResult::error(vec![ContentBlock::text(r#"{"ok":false,"error":"released","reconnecting":false}"#)]);
         assert!(refused_as_released(&refused));
-        assert!(!refused_as_released(&CallToolResult::success(vec![Content::text(r#"{"released":true}"#)])));
+        assert!(!refused_as_released(&CallToolResult::success(vec![ContentBlock::text(r#"{"released":true}"#)])));
     }
 
     #[test]
@@ -6690,7 +7896,7 @@ mod tests {
 
     #[test]
     fn a_slim_structure_keeps_how_far_a_replacement_got() {
-        let mut result = CallToolResult::error(vec![Content::text("FAILED set_value")]);
+        let mut result = CallToolResult::error(vec![ContentBlock::text("FAILED set_value")]);
         result.structured_content = Some(serde_json::json!({
             "ok": false,
             "error": "outcome_unknown",
@@ -6707,7 +7913,7 @@ mod tests {
 
     #[test]
     fn a_slim_structure_keeps_the_verdict_and_the_summary_only() {
-        let mut result = CallToolResult::error(vec![Content::text("FAILED x · step 2 of 2")]);
+        let mut result = CallToolResult::error(vec![ContentBlock::text("FAILED x · step 2 of 2")]);
         result.structured_content = Some(serde_json::json!({
             "ok": false,
             "retry_safe": false,
@@ -6739,7 +7945,7 @@ mod tests {
 
     #[test]
     fn a_result_whose_text_is_the_body_keeps_its_structure() {
-        let mut result = CallToolResult::success(vec![Content::text(r#"{"ok":true,"a":{"b":1}}"#)]);
+        let mut result = CallToolResult::success(vec![ContentBlock::text(r#"{"ok":true,"a":{"b":1}}"#)]);
         result.structured_content = Some(serde_json::json!({"ok": true, "a": {"b": 1}}));
         let slim = shape_structured(result.clone(), StructuredMode::Slim);
         assert_eq!(slim.structured_content, result.structured_content);
@@ -6900,15 +8106,35 @@ mod tests {
         let object=selector.get("anyOf").and_then(|a|a.as_array()).and_then(|a|a.iter()
             .map(|v|resolve(&schema,v)).find(|v|v.get("type")==Some(&serde_json::json!("object")))).unwrap_or(selector);
         assert_eq!(object["type"],"object");
-        assert_eq!(object["additionalProperties"],false);
+        // The listing drops `additionalProperties:false` (serde enforces it,
+        // as the refusals above show); the generated schema still states it.
+        assert!(object.get("additionalProperties").is_none(),"{object}");
+        let raw=serde_json::to_value(rmcp::schemars::schema_for!(iu_core::element_selector::ElementSelector)).unwrap();
+        assert_eq!(raw["additionalProperties"],false,"{raw}");
         assert!(object["properties"]["enabled"].to_string().contains("boolean"));
         assert!(object["properties"]["value_present"].to_string().contains("boolean"));
         assert!(object["properties"]["name"].to_string().contains("string"));
-        assert_eq!(object["properties"].as_object().unwrap().len(),9);
+        assert_eq!(object["properties"].as_object().unwrap().len(),11);
         let index=resolve(&schema,&object["properties"]["index"]);
         assert_eq!(index["type"],"integer");assert_eq!(index["minimum"],0);assert_eq!(index["maximum"],199);
         assert!(!object["required"].as_array().is_some_and(|fields|fields.iter().any(|v|v=="index")));
         assert!(object["properties"].get("predicate").is_none());
+    }
+
+    #[test]
+    fn overlay_refusal_preserves_foreground_diagnostic_in_mcp() {
+        let body = serde_json::json!({"ok":false,"error":"foreground_unproven",
+            "foreground_check":"hosted_owner_unproven","elements":[],
+            "runner_error":{"status":409,"message":"unproven_hits:5"}});
+        let (result, _, _, _) = device_call("409 Conflict", &body.to_string(), |h| async move {
+            h.phone_elements(Parameters(ElementsParams::default())).await
+        });
+        assert_eq!(result.is_error, Some(true));
+        assert!(text_of(&result).contains("hosted_owner_unproven"));
+        let mut actual = result.structured_content.unwrap();
+        let fallback = actual.as_object_mut().unwrap().remove("fallback").unwrap();
+        assert!(fallback.as_str().unwrap().contains("phone_ocr"));
+        assert_eq!(actual, body);
     }
 
     #[test]
@@ -7213,9 +8439,65 @@ mod tests {
     }
 
     #[test]
+    fn path_only_shots_are_private_bounded_and_released() {
+        let store = ShotFiles::default();
+        let header = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10\0\0\0\x20";
+        assert!(store.save(b"bad").is_err());
+        let first = store.save(header).unwrap();
+        assert_eq!(first["width"],16);
+        assert_eq!(first["height"],32);
+        let path = std::path::Path::new(first["path"].as_str().unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), header);
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        let mut last = first.clone();
+        for _ in 0..8 { last = store.save(header).unwrap(); }
+        assert!(!path.exists());
+        drop(store);
+        assert!(!std::path::Path::new(last["path"].as_str().unwrap()).exists());
+    }
+
+    #[test]
+    fn status_projection_keeps_false_and_excludes_unrequested_values() {
+        let original = serde_json::json!({"drivable":false,"owner":"other"});
+        assert_eq!(status_fields(original.clone(), None), original);
+        assert_eq!(status_fields(original, Some(&["drivable".into(),"hint".into()])),
+                   serde_json::json!({"drivable":false,"hint":null}));
+    }
+
+    #[test]
+    fn text_tap_requires_a_complete_unique_confident_line() {
+        let row=serde_json::json!({"text":"保存","confidence":0.95,"x":0.5,"y":0.6});
+        let mut value=serde_json::json!({"ok":true,"truncated":false,"source":"vision",
+            "width":390,"height":844,"coordinates":"normalized_top_left","rows":[row]});
+        assert_eq!(ocr_tap_point(&value,"保存"),Some((0.5,0.6,390,844)));
+        assert!(ocr_tap_point(&value,"存").is_none());
+        value["truncated"]=true.into();
+        assert!(ocr_tap_point(&value,"保存").is_none());
+        value["truncated"]=false.into();
+        value["rows"][0]["confidence"]=0.8.into();
+        assert!(ocr_tap_point(&value,"保存").is_none());
+        value["rows"]=serde_json::json!([row,row]);
+        assert!(ocr_tap_point(&value,"保存").is_none());
+    }
+
+    #[test]
+    fn standalone_ocr_uses_only_the_read_endpoint() {
+        let (result, line, _, _) = device_call("200 OK", r#"{"ok":true,"rows":[{"text":"Save","x":0.5,"y":0.5}]}"#, |h| async move {
+            h.phone_ocr().await
+        });
+        assert_eq!(line, "GET /agent/ocr HTTP/1.1");
+        assert_eq!(result.content.len(), 1);
+        assert!(result.content[0].as_text().unwrap().text.contains("Save"));
+    }
+
+    #[test]
     fn phone_screenshot_asks_for_the_overlay() {
         let (result, line, _, _) = device_call("200 OK", "PNGDATA", |h| async move {
             h.phone_screenshot(Parameters(ScreenshotParams {
+                inline: None,
                 max_side: None,
                 overlay: Some(true),
             }))
@@ -7282,5 +8564,47 @@ mod tests {
         let (allow, warnings) = ToolProfile::parse(Some("phone_logs,phone_app_notes"));
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(listed_names(&allow), ["phone_app_notes", "phone_logs"]);
+    }
+}
+
+#[cfg(test)]
+mod reconnect_stage_tests {
+    use super::{reconnect_stage_detail, slow_stages, with_stage_durations};
+
+    #[test]
+    fn a_reconnect_says_how_long_each_stage_took() {
+        let stages = with_stage_durations(
+            vec![
+                serde_json::json!({"phase": "building", "at_ms": 400}),
+                serde_json::json!({"phase": "launching", "at_ms": 55_400}),
+                serde_json::json!({"phase": "ready", "at_ms": 121_900}),
+            ],
+            121_900,
+        );
+        assert_eq!(stages[0]["ms"], 55_000);
+        assert_eq!(stages[1]["ms"], 66_500);
+        assert_eq!(stages[2]["ms"], 0);
+        assert_eq!(slow_stages(&stages.into()), "building 55 s, launching 66 s");
+        assert_eq!(slow_stages(&serde_json::json!([])), "");
+    }
+
+    #[test]
+    fn reconnect_progress_says_what_setup_is_doing() {
+        let status = |body: serde_json::Value| -> crate::types::StatusResponse {
+            serde_json::from_value(body).unwrap()
+        };
+        assert_eq!(
+            reconnect_stage_detail(&status(serde_json::json!({
+                "ok": true, "drivable": false, "setup_phase": "building",
+                "setup_message": "building the device runner once after an upgrade (about 1-2 min)"
+            }))),
+            "building: building the device runner once after an upgrade (about 1-2 min)"
+        );
+        assert_eq!(
+            reconnect_stage_detail(&status(serde_json::json!({
+                "ok": true, "drivable": true, "setup_message": "ready"
+            }))),
+            "ready"
+        );
     }
 }

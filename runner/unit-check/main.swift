@@ -544,6 +544,20 @@ do {
         "landscape bounds with a landscape interface stay landscape")
 }
 
+do {
+  let frame = CGSize(width: 812, height: 375)
+  let raw: [String: Any] = ["type": "XCUIElementTypeApplication",
+    "rect": ["x": 0, "y": 0, "width": 375, "height": 812],
+    "children": [["visible": false]]]
+  let corrected = ScreenOrientation.landscapeRoot(raw, screen: frame)
+  check((corrected?["rect"] as? [String: Any])?["width"] as? Double == 812, "landscape root covers right-hand controls")
+  check((corrected?["children"] as? [[String: Bool]])?.first?["visible"] == false, "hidden child stays hidden")
+  check(ScreenOrientation.landscapeRoot(raw, screen: CGSize(width: 810, height: 375)) == nil, "no stretching a partial frame")
+  check(ScreenOrientation.canRetryLandscape(truncated: true, nodes: 42, bounded: false, exhausted: false), "small incomplete landscape read")
+  check(!ScreenOrientation.canRetryLandscape(truncated: true, nodes: 42, bounded: true, exhausted: false), "bounded stays bounded")
+  check(!ScreenOrientation.canRetryLandscape(truncated: true, nodes: 501, bounded: false, exhausted: false), "no large retry")
+}
+
 // MARK: - Runner compatibility viewport (issue #257)
 
 do {
@@ -571,6 +585,43 @@ do {
     check(IPURScreenSizeFromFrame(invalid, viewport) == viewport,
           "an unavailable or non-screen system frame keeps the UIKit fallback")
   }
+}
+
+// MARK: - Foldable screens: the largest root frame wins (issue #447)
+
+do {
+  let viewport = CGSize(width: 320, height: 480)
+  let outer = CGRect(x: 0, y: 0, width: 466, height: 678)
+  let inner = CGRect(x: 0, y: 0, width: 669, height: 951)
+  // iPhone Duo, inner display open: SpringBoard's root (or a read taken folded) said 466x678 while
+  // the foreground app's root, which the element tree reports, is 669x951.
+  let natural = IPURScreenSizeFromFrames([outer, inner], 2, viewport)
+  check(natural == inner.size, "the inner display's app root replaces the outer display's frame")
+  let portrait = ScreenOrientation.size(natural: natural, interfaceOrientation: 1)
+  check(TapBounds.firstOffScreen([[["x": 100, "y": 870]]], portrait) == nil,
+        "the reported scroll point (100, 870) is on the 669x951 screen")
+  check(TapBounds.firstOffScreen([[["x": 125, "y": 919]]], portrait) == nil,
+        "the reported sidebar point (125, 919) is on the 669x951 screen")
+  check(!TapBounds.onScreen(CGPoint(x: 100, y: 960), portrait),
+        "a point beyond the inner display is still refused")
+  check(IPURPortraitPoint(CGPoint(x: 100, y: 870), 2, natural) == CGPoint(x: 569, y: 81),
+        "upside down, the touch is turned within the inner display")
+  check(IPURScreenSizeFromFrames([outer], 1, viewport) == outer.size,
+        "folded, the outer display is the screen")
+  // An app root smaller than the system frame (a compatibility-sized app) never shrinks it, and a
+  // landscape root compares by area with a portrait one.
+  let phone = CGRect(x: 0, y: 0, width: 393, height: 852)
+  check(IPURScreenSizeFromFrames([phone, CGRect(x: 0, y: 0, width: 320, height: 568)], 2, viewport) == phone.size,
+        "a smaller app root keeps the system frame")
+  check(IPURScreenSizeFromFrames([CGRect(x: 0, y: 0, width: 852, height: 393), phone], 2, viewport)
+          == CGSize(width: 852, height: 393),
+        "equal screens either way round keep the first")
+  check(IPURScreenSizeFromFrames([CGRect.zero, CGRect(x: 10, y: 0, width: 669, height: 951), phone], 3, viewport)
+          == phone.size,
+        "invalid and offset frames are skipped")
+  check(IPURScreenSizeFromFrames([CGRect.zero, CGRect.null], 2, viewport) == viewport,
+        "no valid frame keeps the fallback")
+  check(IPURScreenSizeFromFrames([], 0, viewport) == viewport, "no frames keeps the fallback")
 }
 
 // MARK: - Touch points turned to the portrait screen
@@ -843,6 +894,13 @@ do {
   check(renewed.node(active) == nil, "renewal cannot revive an already expired handle")
   renewed.renew("missing", node: tree, now: start.addingTimeInterval(122))
   check(renewed.count == 0, "renewal cannot create an unknown handle")
+  check(ElementOwnership.live(current: 7, app: 7, registered: nil), "an element of the app itself is live")
+  check(ElementOwnership.live(current: 9, app: 7, registered: 9),
+        "web content or a remote view stays live while the process that served it serves it")
+  check(!ElementOwnership.live(current: 9, app: 7, registered: nil), "an unrecorded foreign process is not live")
+  check(!ElementOwnership.live(current: 11, app: 7, registered: 9), "a different serving process is not live")
+  check(!ElementOwnership.live(current: 0, app: 7, registered: 0), "pid 0 is never live")
+  check(!ElementOwnership.live(current: 7, app: 0, registered: 7), "an element without an app pid is not live")
 }
 
 // MARK: - Request signing (RunnerAuth)
@@ -1124,6 +1182,98 @@ do {
   var withClear=field;withClear["children"]=[covering]
   let childAction=scene([withClear])
   check(InputTargetCheck.focusPointOccluded(target:childAction.children[0],root:childAction,point:point), "an actionable descendant cannot be blindly tapped as the field")
+}
+
+do {
+  // Keys wait for an arriving keyboard: the same frame for 0.3 s, never a single sighting.
+  let docked = CGRect(x: 0, y: 560, width: 390, height: 284)
+  var settle = KeyboardSettle()
+  check(settle.observe(nil, elapsed: 0) == .wait, "no keyboard yet: wait for one that may be coming")
+  check(settle.observe(CGRect(x: 0, y: 760, width: 390, height: 284), elapsed: 0.1) == .wait, "keyboard sliding in")
+  check(settle.observe(docked, elapsed: 0.2) == .wait, "first sighting of the final frame is not enough")
+  check(settle.observe(docked, elapsed: 0.4) == .wait, "held 0.2 s: not yet")
+  check(settle.observe(docked, elapsed: 0.55) == .settled, "held 0.35 s: settled")
+  var moved = KeyboardSettle()
+  _ = moved.observe(docked, elapsed: 0)
+  check(moved.observe(docked.offsetBy(dx: 0, dy: -44), elapsed: 0.35) == .wait, "a frame that moved restarts the wait")
+  check(moved.observe(docked.offsetBy(dx: 0, dy: -44), elapsed: 0.7) == .settled, "and settles once it holds")
+  var none = KeyboardSettle()
+  check(none.observe(nil, elapsed: 0.3) == .wait, "still within the time a keyboard takes to appear")
+  check(none.observe(.zero, elapsed: 0.65) == .absent, "none came: a hardware keyboard, type as before")
+  var gone = KeyboardSettle()
+  _ = gone.observe(docked, elapsed: 0)
+  check(gone.observe(nil, elapsed: 1.0) == .wait, "a keyboard that vanished mid-wait is not 'absent'")
+}
+
+do {
+  check(TypedTextCheck.landed(typed: "hello", before: "", after: "hello"), "all typed text landed")
+  check(TypedTextCheck.landed(typed: " world", before: "hello", after: "hello world"), "appended to existing text")
+  check(!TypedTextCheck.landed(typed: "teh ", before: "", after: "the "), "length alone does not verify autocorrected content")
+  check(TypedTextCheck.landed(typed: "123456", before: "999999", after: "123456"), "same-length selection replacement is verified")
+  check(TypedTextCheck.landed(typed: "123456", before: "prefix999999", after: "prefix123456"), "replaced suffix is verified without length growth")
+  check(!TypedTextCheck.landed(typed: "hello", before: "", after: "xxxxx"), "same-length wrong content is not verified")
+  check(!TypedTextCheck.landed(typed: "ab.c12x", before: "", after: "ab"), "leading keys only: short")
+  check(!TypedTextCheck.landed(typed: "hello", before: "x", after: "x"), "nothing landed")
+  check(TypedTextCheck.landed(typed: "", before: "x", after: "x"), "nothing to type")
+}
+
+// Only explicit, private enrollment enables icon launches. Direct sessions
+// must ignore even a corrupt pairing, including an empty supplied token.
+do {
+  let fm = FileManager.default
+  let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? fm.removeItem(at: home) }
+  let file = home.appendingPathComponent(RunnerConnectBack.importPath)
+  try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+  let id = String(repeating: "a", count: 32)
+  let key = String(repeating: "b", count: 64)
+  func writePair(_ origin: String) throws {
+    let profile = RunnerConnectBack(origin: origin, id: id, key: key)
+    try JSONEncoder().encode(profile).write(to: file)
+  }
+  check(try RunnerConnectBack.resolve([:], home: home) == nil, "unpaired runner")
+  try writePair("https://receiver.example")
+  check(try RunnerConnectBack.resolve([:], home: home)?.id == id, "manual start selects the paired receiver")
+  let first = RunnerConnectBack(origin: "https://receiver.example", id: id, key: key)
+  let next = RunnerConnectBack(origin: first.origin, id: String(repeating: "c", count: 32), key: key)
+  check(first.statePath != next.statePath, "each enrollment has its own daemon state")
+  let firstState = try first.prepareState(home: home)
+  let nextState = try next.prepareState(home: home)
+  let jobs = "schedules.json"
+  try Data("fixture".utf8).write(to: firstState.appendingPathComponent(jobs))
+  try Data("legacy".utf8).write(to: firstState.deletingLastPathComponent().appendingPathComponent(jobs))
+  check(!fm.fileExists(atPath: nextState.appendingPathComponent(jobs).path), "never load earlier schedules")
+  let alias = home.appendingPathComponent("alias")
+  try fm.createSymbolicLink(at: alias, withDestinationURL: home)
+  check(try first.prepareState(home: alias).path == firstState.path, "resolve a symlinked HOME")
+  let redirect = RunnerConnectBack(origin: first.origin, id: String(repeating: "d", count: 32), key: key)
+  try fm.createSymbolicLink(at: home.appendingPathComponent(redirect.statePath), withDestinationURL: firstState)
+  check((try? redirect.prepareState(home: home)) == nil, "a new enrollment cannot redirect to another state")
+  check(try RunnerConnectBack.resolve(["IPU_RUNNER_TOKEN":key], home: home) == nil, "host launch wins")
+  for url in ["http://receiver.example", "https://name@receiver.example", "https://receiver.example/other"] {
+    try writePair(url)
+    check((try? RunnerConnectBack.resolve([:], home: home)) == nil, "invalid receiver")
+  }
+  try Data("broken".utf8).write(to: file)
+  check(try RunnerConnectBack.resolve(["IPU_RUNNER_TOKEN":""], home: home) == nil, "no fallback on malformed host token")
+  let legacy = home.appendingPathComponent("Library/Application Support/iphone-use/connect-back/relay-identity.json")
+  try fm.createDirectory(at: legacy.deletingLastPathComponent(), withIntermediateDirectories: true)
+  try Data("legacy".utf8).write(to: legacy)
+  try Data("{}".utf8).write(to: file)
+  check(try RunnerConnectBack.resolve([:], home: home) == nil, "unpaired again")
+  check(!fm.fileExists(atPath: legacy.path), "forget removes the old relay identity")
+  let redirected = home.appendingPathComponent("outside")
+  try Data("keep".utf8).write(to: redirected)
+  try fm.createSymbolicLink(at: legacy, withDestinationURL: redirected)
+  check((try? RunnerConnectBack.resolve([:], home: home)) == nil, "legacy symlink rejected")
+  check(try Data(contentsOf: redirected) == Data("keep".utf8), "cleanup never touches a symlink target")
+  try fm.removeItem(at: legacy)
+  try fm.removeItem(at: file)
+  let shared = home.appendingPathComponent("Documents")
+  try fm.createDirectory(at: shared, withIntermediateDirectories: true)
+  try fm.createSymbolicLink(at: file, withDestinationURL: shared.appendingPathComponent("pair.json"))
+  try writePair("https://receiver.example")
+  check((try? RunnerConnectBack.resolve([:], home: home)) == nil, "never pair from shared Documents")
 }
 
 print(failures == 0 ? "unit check: \(checks) checks passed" : "unit check: \(failures) of \(checks) checks FAILED")

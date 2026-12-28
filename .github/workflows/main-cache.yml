@@ -1,0 +1,72 @@
+name: Main build cache
+
+# pr-checks.yml restores its Rust cache but never saves it (every PR branch
+# saving its own copy evicted the one worth keeping). This is the one writer:
+# on every push to main it compiles the workspace the way the PR `test` job
+# does — same image, same pinned toolchain, same `shared-key` — so the next PR
+# starts from a warm dependency cache instead of a 20-minute cold build.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'site/**'
+      - '**/*.md'
+  workflow_dispatch:
+
+concurrency:
+  group: main-cache
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# Runner choice: when the repository variable SELF_HOSTED_RUNNER names a
+# self-hosted runner label (e.g. "build"), same-repository runs go there and
+# fork PRs keep the GitHub-hosted image, so outside code never executes on our
+# machine. Delete the variable to return everything to GitHub-hosted runners.
+jobs:
+  warm:
+    name: Build the workspace on main
+    runs-on: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && fromJSON(format('["self-hosted","{0}"]', vars.SELF_HOSTED_RUNNER)) || 'macos-15' }}
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "2"
+      # Everything rust-cache hashes into its key must match pr-checks.yml.
+      CARGO_TERM_COLOR: always
+      RUST_TOOLCHAIN: 1.96.0
+      # Scope rustup to this job even when another runner changes the default.
+      RUSTUP_TOOLCHAIN: 1.96.0
+      DEVELOPER_DIR: ${{ (vars.SELF_HOSTED_RUNNER != '' && !github.event.pull_request.head.repo.fork) && '/Applications/Xcode.app/Contents/Developer' || '/Applications/Xcode_16.2.app/Contents/Developer' }}
+      IPHONE_USE_URL: http://127.0.0.1:1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master; explicit pinned toolchain
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+
+      - name: Keep Cargo downloads separate from other repositories on build
+        if: runner.environment == 'self-hosted'
+        run: |
+          mkdir -p "$HOME/.cache/iphone-use/cargo"
+          echo "CARGO_HOME=$HOME/.cache/iphone-use/cargo" >> "$GITHUB_ENV"
+      - name: Cache Rust build artefacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: workspace-macos
+          save-if: true
+
+      # Clippy, test and plain build artefacts differ; the PR job needs all
+      # three, so the same packages are compiled all three ways here.
+      - name: Compile what the PR checks compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --locked -- -D warnings
+          cargo test --locked --no-run -p core -p server -p iphone-use-mcp -p legacy-launch
+          cargo test --locked --no-run -p browser-session --features desktop
+          cargo build --locked -p iphone-use-mcp
+          cargo build --locked -p server --bin iphone-use

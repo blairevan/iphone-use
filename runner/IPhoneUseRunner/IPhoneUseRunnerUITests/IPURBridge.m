@@ -15,6 +15,7 @@
 #import <dlfcn.h>
 #import <stdatomic.h>
 #import <mach/mach.h>
+#import <math.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -24,6 +25,8 @@ NSString *const IPURTreeErrorKey = @"error";
 NSString *const IPURTreeNodeCountKey = @"nodeCount";
 NSString *const IPURTreeDepthKey = @"depth";
 NSString *const IPURTreeTruncatedKey = @"truncated";
+NSString *const IPURTreeTimedOutKey = @"timedOut";
+NSString *const IPURTreeBudgetExhaustedKey = @"budgetExhausted";
 NSString *const IPURTreeExtensionCallsKey = @"extensionCalls";
 NSString *const IPURNodeAXElementKey = @"__axElement";
 
@@ -39,7 +42,6 @@ typedef int (*IPURMsgSendInt)(id, SEL);
 typedef long long (*IPURMsgSendLongLong)(id, SEL);
 typedef id (*IPURMsgSendObjectInt)(id, SEL, int);
 typedef id (*IPURMsgSendSnapshotRequest)(id, SEL, id, id, id, NSError **);
-typedef id (*IPURMsgSendElementAtPoint)(id, SEL, CGPoint, NSError **);
 typedef id (*IPURMsgSendMapAttributes)(id, SEL, id, BOOL);
 typedef void (*IPURMsgSendPerformWithOptions)(id, SEL, unsigned int, void (^)(void));
 typedef id (*IPURMsgSendInitRecordDisplay)(id, SEL, NSString *, unsigned long long, long long);
@@ -85,7 +87,126 @@ static BOOL IPURPointHitTestAvailable(id client)
   } @catch (__unused NSException *exception) { return NO; }
 }
 
+// A WebKit hit can belong to a hosted process absent from activeApplications
+// (Safari's or a WeChat mini program's WebContent). Credit it to an app only
+// when its exact AX identity occurs in that app's snapshot and every other
+// candidate snapshot was read completely without it. The owner's own tree may
+// be cut short (a mini-program page easily passes 512 nodes or depth 40): the
+// hit found inside it is positive evidence. A truncated *other* tree could
+// hide the same element, so it blocks every credit.
+static NSUInteger const IPURHostedProofMaxNodes = 4096;
+static NSTimeInterval const IPURHostedProofSeconds = 2.5;
+static id IPURKVC(id snapshot, NSString *key);
+/// snapshotForRoot returns a snapshot and writes the depth it was requested
+/// with; nodes at that depth may have withheld children. It must not start a
+/// request once the shared deadline has passed.
+static NSDictionary *IPURHostedHitOwners(NSDictionary *candidates, NSArray *hits,
+                                        id (^snapshotForRoot)(id root, NSTimeInterval deadline, NSInteger *depth),
+                                        NSMutableString *diagnostic)
+{
+  if (candidates.count > 4) { [diagnostic appendString:@" hosted:too_many_candidates"]; return nil; }
+  NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + IPURHostedProofSeconds;
+  NSMutableDictionary *membersByPID = [NSMutableDictionary dictionary];
+  NSMutableSet *complete = [NSMutableSet set];
+  for (NSNumber *candidatePID in candidates) {
+    if (NSProcessInfo.processInfo.systemUptime >= deadline) {
+      [diagnostic appendFormat:@" %@:not_read(deadline)", candidatePID]; continue;
+    }
+    NSInteger depthLimit = 0;
+    id snapshot = snapshotForRoot(candidates[candidatePID], deadline, &depthLimit);
+    if (snapshot == nil) { [diagnostic appendFormat:@" %@:no_snapshot", candidatePID]; continue; }
+    if ([IPURBridge pidForAXElement:IPURKVC(snapshot, @"accessibilityElement")] != candidatePID.intValue) {
+      [diagnostic appendFormat:@" %@:root_pid_mismatch", candidatePID]; continue;
+    }
+    NSMutableArray *pending = [NSMutableArray arrayWithObject:@[snapshot, @0]];
+    NSMutableSet *members = [NSMutableSet set];
+    NSUInteger count = 0;
+    NSString *cut = nil;
+    while (pending.count > 0) {
+      if (count >= IPURHostedProofMaxNodes) { cut = @"nodes"; break; }
+      if (NSProcessInfo.processInfo.systemUptime >= deadline) { cut = @"deadline"; break; }
+      count++;
+      NSArray *entry = pending.lastObject; [pending removeLastObject];
+      id node = entry[0]; NSUInteger depth = [entry[1] unsignedIntegerValue];
+      id ax = IPURKVC(node, @"accessibilityElement");
+      if (ax != nil) [members addObject:ax];
+      id children = IPURKVC(node, @"children");
+      if (![children isKindOfClass:NSArray.class]) { cut = cut ?: @"children_unreadable"; continue; }
+      // The AX server stops at the requested depth and may cap wide lists. A
+      // node on the deepest level reads as childless even when it is not.
+      if (depthLimit > 0 && (NSInteger)depth + 1 >= depthLimit) { cut = cut ?: @"depth"; continue; }
+      if ([children count] == 0) continue;
+      if ([children count] >= 512) cut = cut ?: @"wide";
+      for (id child in children) [pending addObject:@[child, @(depth + 1)]];
+    }
+    membersByPID[candidatePID] = members;
+    if (cut == nil) [complete addObject:candidatePID];
+    [diagnostic appendFormat:@" %@:%lu%@", candidatePID, (unsigned long)count,
+      cut ? [@" cut:" stringByAppendingString:cut] : @" complete"];
+  }
+  NSMutableDictionary *owners = [NSMutableDictionary dictionary];
+  NSUInteger unowned = 0;
+  for (id hit in hits) {
+    if (hit == NSNull.null) continue;
+    NSNumber *owner = nil; BOOL ambiguous = NO;
+    for (NSNumber *candidatePID in membersByPID) {
+      if ([membersByPID[candidatePID] containsObject:hit]) {
+        if (owner != nil) { ambiguous = YES; break; }
+        owner = candidatePID;
+      }
+    }
+    if (owner == nil || ambiguous) { unowned++; continue; }
+    BOOL othersComplete = YES;
+    for (NSNumber *candidatePID in candidates) {
+      if (![candidatePID isEqual:owner] && ![complete containsObject:candidatePID]) othersComplete = NO;
+    }
+    if (othersComplete) owners[hit] = owner; else unowned++;
+  }
+  if (unowned > 0) [diagnostic appendFormat:@" unproven_hits:%lu", (unsigned long)unowned];
+  return owners;
+}
+
 @implementation IPURBridge
+
+// MARK: - AX timeout configuration
+
++ (NSDictionary<NSString *, id> *)configureAXTimeout:(double)seconds
+{
+  if (!isfinite(seconds) || seconds <= 0 || seconds > 30) return @{@"supported": @NO, @"reason": @"invalid_timeout"};
+  typedef double (*GetTimeout)(void);
+  typedef void (*SetTimeout)(double);
+  GetTimeout get = (GetTimeout)dlsym(RTLD_DEFAULT, "_XCTAXIPCTimeout");
+  SetTimeout set = (SetTimeout)dlsym(RTLD_DEFAULT, "_XCTSetAXIPCTimeout");
+  id client = [self axClient];
+  SEL selector = NSSelectorFromString(@"_setAXTimeout:error:");
+  if (get == NULL || set == NULL || client == nil || ![client respondsToSelector:selector]) {
+    return @{@"supported": @NO, @"reason": @"timeout_api_unavailable"};
+  }
+  NSMethodSignature *signature = [client methodSignatureForSelector:selector];
+  if (signature.numberOfArguments != 4 || strcmp(signature.methodReturnType, @encode(BOOL)) != 0
+      || strcmp([signature getArgumentTypeAtIndex:2], @encode(double)) != 0
+      || strcmp([signature getArgumentTypeAtIndex:3], "^@") != 0) {
+    return @{@"supported": @NO, @"reason": @"timeout_api_signature_unproven"};
+  }
+  double before = NAN;
+  NSError *error = nil;
+  BOOL remote = NO;
+  @try {
+    before = get();
+    if (!isfinite(before) || before <= 0) return @{@"supported": @NO, @"reason": @"timeout_state_unproven"};
+    remote = ((BOOL (*)(id, SEL, double, NSError **))objc_msgSend)(client, selector, seconds, &error);
+    if (!remote) return @{@"supported": @YES, @"remote_acknowledged": @NO, @"client_before": @(before)};
+    // The C setter changes the client Future wrapper as well as sending the
+    // server setting. Its void return alone must not be treated as remote ACK.
+    set(seconds);
+    double after = get();
+    return @{@"supported": @YES, @"remote_acknowledged": @YES, @"client_before": @(before),
+             @"client_after": isfinite(after) ? @(after) : (id)NSNull.null,
+             @"requested": @(seconds), @"client_matches": @((BOOL)(isfinite(after) && fabs(after-seconds)<0.001))};
+  } @catch (__unused NSException *exception) {
+    return @{@"supported": @YES, @"remote_acknowledged": @(remote), @"reason": @"timeout_configuration_exception"};
+  }
+}
 
 // MARK: - Small runtime helpers
 
@@ -205,6 +326,31 @@ static BOOL IPURRequestCacheEnabled = NO;
 static NSArray *IPURCachedActive = nil;
 static id IPURCachedSystem = nil;
 static NSValue *IPURCachedScreenSize = nil;
+static id IPURCachedForeground = nil;
+static int IPURCachedForegroundPID = 0;
+// Across requests: a hosted (WebContent) pid once proven to belong to an app.
+// Used only while that app is still an active candidate; a fresh proof runs
+// whenever the cached owner does not win the vote on its own. A pid can be
+// reused once its process ends, so the memory is dropped when the set of
+// active apps changes and goes stale after IPURHostedOwnerSeconds.
+static NSMutableDictionary<NSNumber *, NSNumber *> *IPURHostedOwnerByPID = nil;
+static NSSet<NSNumber *> *IPURHostedOwnerCandidatePIDs = nil;
+static NSTimeInterval IPURHostedOwnerProvenAt = 0;
+static NSTimeInterval IPURHostedOwnerSeconds = 60;
+static NSString *IPURForegroundDiagnosticText = nil;
+
++ (void)forgetHostedOwners
+{
+  IPURHostedOwnerByPID = nil;
+  IPURHostedOwnerCandidatePIDs = nil;
+  IPURHostedOwnerProvenAt = 0;
+  IPURForegroundDiagnosticText = nil;
+}
+
++ (nullable NSString *)lastForegroundDiagnostic
+{
+  return IPURForegroundDiagnosticText;
+}
 
 + (void)setRequestCacheEnabled:(BOOL)enabled
 {
@@ -213,6 +359,8 @@ static NSValue *IPURCachedScreenSize = nil;
   IPURCachedActive = nil;
   IPURCachedSystem = nil;
   IPURCachedScreenSize = nil;
+  IPURCachedForeground = nil;
+  IPURCachedForegroundPID = 0;
 }
 
 + (void)invalidateRequestCache
@@ -221,6 +369,8 @@ static NSValue *IPURCachedScreenSize = nil;
   IPURCachedActive = nil;
   IPURCachedSystem = nil;
   IPURCachedScreenSize = nil;
+  IPURCachedForeground = nil;
+  IPURCachedForegroundPID = 0;
 }
 
 static BOOL IPURUseRequestCache(void)
@@ -264,6 +414,8 @@ static BOOL IPURUseRequestCache(void)
   return element;
 }
 
+static CGSize IPURSnapshotFrameSize(id snapshot);
+
 + (nullable id)foregroundApplicationElementWithProbePoint:(CGPoint)probePoint pid:(int *)pid
 {
   return [self foregroundApplicationElementWithProbe:^CGPoint { return probePoint; } pid:pid];
@@ -272,61 +424,262 @@ static BOOL IPURUseRequestCache(void)
 + (nullable id)foregroundApplicationElementWithProbe:(CGPoint (NS_NOESCAPE ^)(void))probe pid:(int *)pid
 {
   if (pid != NULL) *pid = 0;
-  NSArray *active = [self activeApplicationElements];
-  // Both the app and SpringBoard branches select this same element when
-  // there is one valid active application. No system lookup or probe is needed.
-  if (active.count == 1) {
-    id sole = active.firstObject;
-    int solePID = [self pidForAXElement:sole];
-    if (solePID > 0) {
-      if (pid != NULL) *pid = solePID;
-      return sole;
-    }
+  if (IPURUseRequestCache() && IPURCachedForeground != nil) {
+    if (pid != NULL) *pid = IPURCachedForegroundPID;
+    return IPURCachedForeground;
   }
-  int springBoardPID = [self pidForAXElement:[self systemApplicationElement] ?: NSNull.null];
-  NSMutableArray *candidates = [NSMutableArray array];
-  id springBoard = nil;
-  for (id element in active) {
-    int elementPID = [self pidForAXElement:element];
-    if (elementPID <= 0) continue;
-    BOOL isSpringBoard = springBoardPID > 0
-      ? elementPID == springBoardPID
-      : [[self bundleIDForPID:elementPID] isEqualToString:IPURSpringBoardBundleID];
-    if (isSpringBoard) {
-      springBoard = element;
-    } else {
-      [candidates addObject:element];
-    }
+  IPURForegroundDiagnosticText = nil;
+  NSMutableString *diagnostic = [NSMutableString string];
+  NSMutableDictionary<NSNumber *, id> *candidates = [NSMutableDictionary dictionary];
+  for (id element in [self activeApplicationElements]) {
+    int candidatePID = [self pidForAXElement:element];
+    if (candidatePID > 0 && candidates[@(candidatePID)] == nil) candidates[@(candidatePID)] = element;
   }
+  id system = [self systemApplicationElement];
+  int systemPID = [self pidForAXElement:system];
+  if (systemPID > 0 && candidates[@(systemPID)] == nil) candidates[@(systemPID)] = system;
+  if (candidates.count == 0) { IPURForegroundDiagnosticText = @"no active application"; return nil; }
+  // Checked on every read, before any shortcut can pick an app directly, so a
+  // remembered hosted pid never survives a change in the active apps.
+  NSSet<NSNumber *> *candidatePIDs = [NSSet setWithArray:candidates.allKeys];
+  if (IPURHostedOwnerByPID != nil &&
+      (![IPURHostedOwnerCandidatePIDs isEqualToSet:candidatePIDs] ||
+       NSProcessInfo.processInfo.systemUptime - IPURHostedOwnerProvenAt > IPURHostedOwnerSeconds)) {
+    IPURHostedOwnerByPID = nil; IPURHostedOwnerCandidatePIDs = nil; IPURHostedOwnerProvenAt = 0;
+  }
+
+  // An active process can be a small PiP, keyboard or status-strip overlay.
+  // Even a sole AX candidate is not proof that it owns the visible app.
+  id axClient = [self axClient];
+  // The similarly named accessibilityElementForElementAtPoint:error: is a
+  // macOS-only assertion stub on XCAXClient_iOS. The iOS hit-test wrapper
+  // forwards to requestElementAtPoint:reply: and ignores its first object arg.
+  SEL hitTest = NSSelectorFromString(@"hitTestElement:withPoint:error:");
+  if (!IPURPointHitTestAvailable(axClient)) { IPURForegroundDiagnosticText = @"point hit-test unavailable"; return nil; }
+  CGPoint center = probe();
+  if (!isfinite(center.x) || !isfinite(center.y) || center.x <= 0 || center.y <= 0) {
+    IPURForegroundDiagnosticText = @"no screen geometry"; return nil;
+  }
+  const CGFloat factors[9][2] = {
+    {1, 1}, {.4, .4}, {1.6, 1.6}, {1.6, .4}, {.4, 1.6},
+    {1, .4}, {1.6, 1}, {1, 1.6}, {.4, 1}
+  };
+  NSMutableDictionary<NSNumber *, NSNumber *> *votes = [NSMutableDictionary dictionary];
   id chosen = nil;
-  if (candidates.count == 1) {
-    chosen = candidates.firstObject;
-  } else if (candidates.count > 1) {
-    // Several apps report active (split screen, a PiP, an app extension): ask the AX server
-    // who owns the probe point, like runner's active-app detection point.
-    id axClient = [self axClient];
-    SEL hitTest = NSSelectorFromString(@"accessibilityElementForElementAtPoint:error:");
-    if (axClient != nil && [axClient respondsToSelector:hitTest]) {
-      NSError *error = nil;
-      id hit = nil;
-      @try {
-        hit = ((IPURMsgSendElementAtPoint)objc_msgSend)(axClient, hitTest, probe(), &error);
-      } @catch (__unused NSException *exception) {
-        hit = nil;
+  int chosenPID = 0;
+  NSMutableArray *hits = [NSMutableArray array];
+  for (NSUInteger index = 0; index < 9; index++) {
+    CGPoint point = CGPointMake(center.x * factors[index][0], center.y * factors[index][1]);
+    id hit = nil;
+    NSError *error = nil;
+    @try {
+      hit = ((IPURMsgSendHitTestSnapshot)objc_msgSend)(axClient, hitTest, nil, point, &error);
+    } @catch (__unused NSException *exception) { hit = nil; }
+    int hitPID = error == nil ? [self pidForAXElement:hit] : 0;
+    [hits addObject:hitPID > 0 ? hit : NSNull.null];
+    if (hitPID > 0) votes[@(hitPID)] = @(votes[@(hitPID)].unsignedIntegerValue + 1);
+    // Three distributed points agree: the ordinary one-app case needs no
+    // remaining probes. Cache only for this command, until invalidation.
+    if (index == 2 && hitPID > 0 && votes[@(hitPID)].unsignedIntegerValue == 3 && candidates[@(hitPID)] != nil) {
+      chosen = candidates[@(hitPID)]; chosenPID = hitPID; break;
+    }
+  }
+  if (chosen == nil) {
+    // Unknown PIDs and missed probes do not become votes for a candidate.
+    // Require a strict majority of all nine points; never pick list order.
+    for (NSNumber *candidatePID in candidates) {
+      if (votes[candidatePID].unsignedIntegerValue >= 5) {
+        chosen = candidates[candidatePID]; chosenPID = candidatePID.intValue; break;
       }
-      int hitPID = [self pidForAXElement:hit];
-      for (id element in candidates) {
-        if (hitPID > 0 && [self pidForAXElement:element] == hitPID) {
-          chosen = element;
-          break;
+    }
+  }
+  // A landscape screen can still have a portrait AX hit-test space. Only
+  // retry when every clipped column missed and the in-bounds hits agree.
+  // Require a fresh majority for the same active app, without pooling grids.
+  if (chosen == nil && center.x > center.y && hits.count == 9 && votes.count == 1) {
+    NSNumber *candidate = votes.allKeys.firstObject;
+    BOOL clipped = YES;
+    for (NSUInteger i = 0; i < 9 && clipped; i++) {
+      BOOL outside = center.x * factors[i][0] >= center.y * 2;
+      clipped = outside == (hits[i] == NSNull.null);
+    }
+    if (!clipped) {
+      [diagnostic appendString:@" portrait_retry:skipped(pattern)"];
+    } else if (candidates[candidate] == nil) {
+      // A hosted PID must still be attributed by the hosted-owner path below.
+      [diagnostic appendString:@" portrait_retry:skipped(hosted)"];
+    } else {
+      NSUInteger matching = 0, tested = 0;
+      while (matching < 5 && matching + (9 - tested) >= 5) {
+        NSUInteger i = tested++;
+        CGPoint point = CGPointMake(center.y * factors[i][0], center.x * factors[i][1]);
+        NSError *error = nil;
+        id hit = nil;
+        @try {
+          hit = ((IPURMsgSendHitTestSnapshot)objc_msgSend)(axClient, hitTest, nil, point, &error);
+        } @catch (__unused NSException *exception) { hit = nil; }
+        if (!error && [self pidForAXElement:hit] == candidate.intValue) matching++;
+      }
+      if (matching >= 5 && CGPointEqualToPoint(probe(), center)) {
+        chosen = candidates[candidate];
+        chosenPID = candidate.intValue;
+      } else {
+        [diagnostic appendFormat:@" portrait_retry:%lu/%lu(%@)", (unsigned long)matching,
+          (unsigned long)tested, matching >= 5 ? @"geometry_changed" : @"no_majority"];
+      }
+    }
+  }
+  // A foldable (iPhone Duo, issue #447) draws on its inner display while the hit test seems to
+  // answer only inside the cover display: every point beyond that rectangle misses, so no app can
+  // reach five votes. Retry only when another root really has such a size, the misses are exactly
+  // the points outside it and all hits agree on one active app. Require a fresh majority there.
+  if (chosen == nil && hits.count == 9 && votes.count == 1 && candidates[votes.allKeys.firstObject] != nil
+      && ![diagnostic containsString:@"_majority"] && ![diagnostic containsString:@"geometry_changed"]) {
+    NSNumber *candidate = votes.allKeys.firstObject;
+    CGSize clip = CGSizeZero;
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 1.5;
+    for (id element in candidates.allValues) {
+      if (NSProcessInfo.processInfo.systemUptime >= deadline) break;
+      CGSize root = IPURSnapshotFrameSize([self requestSnapshotForElement:element maxDepth:1 maxNodes:1 error:NULL]);
+      for (int turned = 0; turned < 2; turned++) {
+        CGSize size = turned ? CGSizeMake(root.height, root.width) : root;
+        if (size.width <= 0 || size.width * size.height <= clip.width * clip.height) continue;
+        BOOL matches = YES;
+        for (NSUInteger i = 0; i < 9 && matches; i++) {
+          BOOL outside = center.x * factors[i][0] >= size.width || center.y * factors[i][1] >= size.height;
+          matches = outside == (hits[i] == NSNull.null);
+        }
+        if (matches) clip = size;
+      }
+    }
+    if (clip.width <= 0) {
+      [diagnostic appendString:@" clip_retry:skipped(no_matching_root)"];
+    } else {
+      NSUInteger matching = 0, tested = 0;
+      while (matching < 5 && matching + (9 - tested) >= 5) {
+        NSUInteger i = tested++;
+        CGPoint point = CGPointMake(clip.width / 2 * factors[i][0], clip.height / 2 * factors[i][1]);
+        NSError *error = nil;
+        id hit = nil;
+        @try {
+          hit = ((IPURMsgSendHitTestSnapshot)objc_msgSend)(axClient, hitTest, nil, point, &error);
+        } @catch (__unused NSException *exception) { hit = nil; }
+        if (!error && [self pidForAXElement:hit] == candidate.intValue) matching++;
+      }
+      if (matching >= 5 && CGPointEqualToPoint(probe(), center)) {
+        chosen = candidates[candidate];
+        chosenPID = candidate.intValue;
+      } else {
+        [diagnostic appendFormat:@" clip_retry:%.0fx%.0f:%lu/%lu(%@)", clip.width, clip.height,
+          (unsigned long)matching, (unsigned long)tested, matching >= 5 ? @"geometry_changed" : @"no_majority"];
+      }
+    }
+  }
+  if (chosen == nil && hits.count == 9) {
+    BOOL hasHostedHit = NO;
+    for (id hit in hits) if (hit != NSNull.null && candidates[@([self pidForAXElement:hit])] == nil) hasHostedHit = YES;
+    if (hasHostedHit && IPURHostedOwnerByPID.count > 0) {
+      // A hosted pid proven earlier: count it for its app without a new scan,
+      // and only when that app wins outright on these nine probes.
+      NSMutableDictionary *cachedVotes = [NSMutableDictionary dictionary];
+      for (id hit in hits) {
+        if (hit == NSNull.null) continue;
+        NSNumber *owner = @([self pidForAXElement:hit]);
+        if (candidates[owner] == nil) owner = IPURHostedOwnerByPID[owner];
+        if (owner != nil && candidates[owner] != nil) cachedVotes[owner] = @([cachedVotes[owner] unsignedIntegerValue] + 1);
+      }
+      for (NSNumber *candidatePID in candidates) {
+        if ([cachedVotes[candidatePID] unsignedIntegerValue] >= 5) {
+          chosen = candidates[candidatePID]; chosenPID = candidatePID.intValue; break;
         }
       }
     }
-    if (chosen == nil) chosen = candidates.firstObject;
-  } else {
-    chosen = springBoard ?: [self systemApplicationElement];
+    if (chosen == nil && hasHostedHit) {
+      NSDictionary *owners = IPURHostedHitOwners(candidates, hits, ^id(id root, NSTimeInterval deadline, NSInteger *depth) {
+        // Deep web content can make the AX server refuse a deep bulk request,
+        // so retry shallower. An IPC timeout is not that: the app is not
+        // answering, and another request would wait out the timeout again.
+        for (NSNumber *rung in @[@56, @40, @24]) {
+          if (NSProcessInfo.processInfo.systemUptime >= deadline) return nil;
+          NSString *error = nil;
+          id snapshot = [self requestSnapshotForElement:root maxDepth:rung.integerValue
+                                               maxNodes:IPURHostedProofMaxNodes error:&error];
+          if (snapshot != nil) { *depth = rung.integerValue; return snapshot; }
+          if ([error containsString:@"kAXErrorIPCTimeout"]) return nil;
+        }
+        return nil;
+      }, diagnostic);
+      // Recount each probe once. Unknown/ambiguous hits never become a vote.
+      NSMutableDictionary *hostedVotes = [NSMutableDictionary dictionary];
+      for (id hit in hits) {
+        if (hit == NSNull.null) continue;
+        NSNumber *owner = @([self pidForAXElement:hit]);
+        if (candidates[owner] == nil) owner = owners[hit];
+        if (owner != nil) hostedVotes[owner] = @([hostedVotes[owner] unsignedIntegerValue] + 1);
+      }
+      for (NSNumber *candidatePID in candidates) {
+        if ([hostedVotes[candidatePID] unsignedIntegerValue] >= 5) {
+          chosen = candidates[candidatePID]; chosenPID = candidatePID.intValue; break;
+        }
+      }
+      if (chosen != nil) {
+        // Keep only what this proof verified: older entries would otherwise
+        // ride on the new timestamp.
+        IPURHostedOwnerByPID = [NSMutableDictionary dictionary];
+        IPURHostedOwnerCandidatePIDs = candidatePIDs;
+        IPURHostedOwnerProvenAt = NSProcessInfo.processInfo.systemUptime;
+        for (id hit in hits) {
+          if (hit == NSNull.null || ![owners[hit] isEqual:@(chosenPID)]) continue;
+          IPURHostedOwnerByPID[@([self pidForAXElement:hit])] = @(chosenPID);
+        }
+      }
+    }
   }
-  if (chosen != nil && pid != NULL) *pid = [self pidForAXElement:chosen];
+  if (chosen == nil) {
+    NSMutableArray *tally = [NSMutableArray array];
+    NSUInteger missed = 0, hosted = 0;
+    for (id hit in hits) {
+      if (hit == NSNull.null) { missed++; continue; }
+      if (candidates[@([self pidForAXElement:hit])] == nil) hosted++;
+    }
+    for (NSNumber *candidatePID in candidates) [tally addObject:[NSString stringWithFormat:@"%@=%lu", candidatePID, (unsigned long)[votes[candidatePID] unsignedIntegerValue]]];
+    // Name the processes the hosted hits landed on (bundle id only, never
+    // screen content): an iOS Face ID / passcode sheet over the app is hosted
+    // by a system process that is not an active application, and the caller
+    // should hand that to the person instead of retrying the read.
+    NSMutableOrderedSet *hostedOwners = [NSMutableOrderedSet orderedSet];
+    for (id hit in hits) {
+      if (hit == NSNull.null) continue;
+      int hitPID = [self pidForAXElement:hit];
+      if (candidates[@(hitPID)] != nil) continue;
+      // Fresh lookup: a recycled pid must not keep an old name here, since the
+      // daemon decides from this name whether a person has to act. Bounded by
+      // the nine probes, so no cap that could drop the auth process.
+      [hostedOwners addObject:[NSString stringWithFormat:@"%d=%@", hitPID, [self bundleIDForPID:hitPID fresh:YES] ?: @"?"]];
+    }
+    NSString *ownersText = hostedOwners.count
+      ? [@" hosted_owners:" stringByAppendingString:[hostedOwners.array componentsJoinedByString:@","]] : @"";
+    // Report the spatial pattern without taking another snapshot. Rows are
+    // top to bottom, columns left to right. Keep hosted_owners last.
+    NSMutableString *grid = [NSMutableString string];
+    if (hits.count == 9) {
+      const NSUInteger order[] = {1, 5, 3, 8, 0, 6, 4, 7, 2};
+      [grid appendFormat:@" grid:%.0fx%.0f:", center.x * 2, center.y * 2];
+      for (NSUInteger i = 0; i < 9; i++) {
+        if (i == 3 || i == 6) [grid appendString:@"/"];
+        id hit = hits[order[i]];
+        [grid appendString:hit == NSNull.null ? @"." :
+          (candidates[@([self pidForAXElement:hit])] ? @"A" : @"H")];
+      }
+    }
+    IPURForegroundDiagnosticText = [NSString stringWithFormat:@"votes %@ of %lu probes, %lu missed, %lu hosted;%@%@%@",
+      [tally componentsJoinedByString:@" "], (unsigned long)hits.count, (unsigned long)missed, (unsigned long)hosted,
+      diagnostic.length ? diagnostic : @" no hosted proof attempted", grid, ownersText];
+  }
+  if (chosen != nil) {
+    if (pid != NULL) *pid = chosenPID;
+    if (IPURUseRequestCache()) { IPURCachedForeground = chosen; IPURCachedForegroundPID = chosenPID; }
+  }
   return chosen;
 }
 
@@ -377,15 +730,29 @@ static BOOL IPURUseRequestCache(void)
 
 + (nullable NSString *)bundleIDForPID:(int)pid
 {
+  return [self bundleIDForPID:pid fresh:NO];
+}
+
++ (nullable NSString *)bundleIDForPID:(int)pid fresh:(BOOL)fresh
+{
   if (pid <= 0) return nil;
+  // pid -> bundle id, kept for 60 s: pids are recycled after an app quits, and a stale
+  // entry would name the wrong app (one lookup per minute per pid is cheap).
+  static const CFTimeInterval kBundleIDCacheTTL = 60;
   static NSMutableDictionary<NSNumber *, NSString *> *cache;
+  static NSMutableDictionary<NSNumber *, NSNumber *> *cachedAt;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
     cache = [NSMutableDictionary dictionary];
+    cachedAt = [NSMutableDictionary dictionary];
   });
+  CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
   @synchronized(cache) {
     NSString *cached = cache[@(pid)];
-    if (cached != nil) return cached;
+    NSNumber *storedAt = cachedAt[@(pid)];
+    if (!fresh && cached != nil && storedAt != nil && now - storedAt.doubleValue < kBundleIDCacheTTL) return cached;
+    [cache removeObjectForKey:@(pid)];
+    [cachedAt removeObjectForKey:@(pid)];
   }
   id bundleID = IPURObject([self applicationForPID:pid], @"bundleID");
   if (![bundleID isKindOfClass:NSString.class] || [(NSString *)bundleID length] == 0) {
@@ -408,6 +775,7 @@ static BOOL IPURUseRequestCache(void)
   if (![bundleID isKindOfClass:NSString.class] || [(NSString *)bundleID length] == 0) return nil;
   @synchronized(cache) {
     cache[@(pid)] = bundleID;
+    cachedAt[@(pid)] = @(now);
   }
   return bundleID;
 }
@@ -873,36 +1241,58 @@ static NSDictionary *IPURRect(id snapshot)
   };
 }
 
-// A valid system frame is this device's screen and does not change: callers apply the
-// interface orientation from its short and long sides. So it is read once per runner launch
-// rather than once per request (a snapshot round trip before every touch). The UIKit fallback
-// is not kept, so a later call tries the system frame again.
-static CGSize IPURStableScreenSize;
-static BOOL IPURHasStableScreenSize = NO;
+// The screen is read from the system root and the active applications' roots (shallow snapshots)
+// and kept for a short while: every touch needs it, and a snapshot round trip before each one is
+// too slow. It is not kept for the runner's lifetime: a foldable (iPhone Duo, issue #447) changes
+// screens when it is opened or closed, and a size read on the other display refused every point
+// beyond it. The UIKit fallback is kept for one command request only, so a later call tries the
+// snapshots again.
+static CGSize IPURRecentScreenSize;
+static CFAbsoluteTime IPURRecentScreenSizeAt = 0;
+static const CFTimeInterval IPURScreenSizeTTL = 1.0;
 
-+ (CGSize)screenSizePoints
+static CGSize IPURSnapshotFrameSize(id snapshot)
 {
-  @synchronized (self) {
-    if (IPURHasStableScreenSize) return IPURStableScreenSize;
-  }
-  if (IPURUseRequestCache() && IPURCachedScreenSize != nil) return IPURCachedScreenSize.CGSizeValue;
-  // Read the system root only: no foreground resolution (which itself needs screenCenter),
-  // children, or application content. UIKit's nativeBounds can be compatibility-sized too.
-  id system = [self systemApplicationElement];
-  id snapshot = system == nil ? nil : [self requestSnapshotForElement:system
-                                                            maxDepth:1 maxNodes:1 error:NULL];
   CGRect frame = CGRectZero;
   id value = IPURKVC(snapshot, @"frame");
   if ([value isKindOfClass:NSValue.class] && strcmp([(NSValue *)value objCType], @encode(CGRect)) == 0) {
     [(NSValue *)value getValue:&frame];
   }
-  CGSize systemSize = IPURScreenSizeFromFrame(frame, CGSizeZero);
-  if (systemSize.width > 0) {
-    @synchronized (self) {
-      IPURStableScreenSize = systemSize;
-      IPURHasStableScreenSize = YES;
+  return IPURScreenSizeFromFrame(frame, CGSizeZero);
+}
+
++ (CGSize)screenSizePoints
+{
+  @synchronized (self) {
+    if (IPURRecentScreenSizeAt > 0
+        && CFAbsoluteTimeGetCurrent() - IPURRecentScreenSizeAt < IPURScreenSizeTTL) {
+      return IPURRecentScreenSize;
     }
-    return systemSize;
+  }
+  if (IPURUseRequestCache() && IPURCachedScreenSize != nil) return IPURCachedScreenSize.CGSizeValue;
+  // Read roots only: no foreground resolution (which itself needs screenCenter), children, or
+  // application content. UIKit's nativeBounds can be compatibility-sized too.
+  NSMutableArray *elements = [NSMutableArray array];
+  id system = [self systemApplicationElement];
+  if (system != nil) [elements addObject:system];
+  for (id element in [self activeApplicationElements]) {
+    if (element != system) [elements addObject:element];
+  }
+  CGRect frames[8];
+  size_t count = 0;
+  for (id element in elements) {
+    if (count == sizeof(frames) / sizeof(frames[0])) break;
+    id snapshot = [self requestSnapshotForElement:element maxDepth:1 maxNodes:1 error:NULL];
+    CGSize size = IPURSnapshotFrameSize(snapshot);
+    if (size.width > 0) frames[count++] = CGRectMake(0, 0, size.width, size.height);
+  }
+  CGSize screenSize = IPURScreenSizeFromFrames(frames, count, CGSizeZero);
+  if (screenSize.width > 0) {
+    @synchronized (self) {
+      IPURRecentScreenSize = screenSize;
+      IPURRecentScreenSizeAt = CFAbsoluteTimeGetCurrent();
+    }
+    return screenSize;
   }
   CGSize size = UIScreen.mainScreen.bounds.size;
   if (IPURUseRequestCache()) IPURCachedScreenSize = [NSValue valueWithCGSize:size];
@@ -954,7 +1344,9 @@ static NSMutableDictionary *IPURSerialize(
 
   node[@"type"] = [IPURBridge elementTypeName:elementType];
   node[@"label"] = label ?: (id)NSNull.null;
-  // runner's name: the identifier when there is one, else the label.
+  // runner's name: the identifier when there is one, else the label. It duplicates
+  // rawIdentifier/label, but the daemon's tree parser reads `name` (crates/server/src/runner.rs,
+  // core element_selector), so it stays as part of the wire format.
   node[@"name"] = identifier ?: label ?: (id)NSNull.null;
   node[@"value"] = value ?: (id)NSNull.null;
   id valueTruncated = IPURKVC(snapshot, @"isTruncatedValue");
@@ -1060,6 +1452,22 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
                                           rememberKey:(nullable NSString *)rememberKey
                                       includeElements:(BOOL)includeElements
 {
+  return [self runnerTreeForAXElement:axElement maxDepth:maxDepth maxNodes:maxNodes
+                  extensionCallLimit:extensionCallLimit rememberKey:rememberKey
+                      includeElements:includeElements budgetMs:0];
+}
+
++ (NSDictionary<NSString *, id> *)runnerTreeForAXElement:(id)axElement
+                                             maxDepth:(NSInteger)maxDepth
+                                             maxNodes:(NSInteger)maxNodes
+                                   extensionCallLimit:(NSInteger)extensionCallLimit
+                                          rememberKey:(nullable NSString *)rememberKey
+                                      includeElements:(BOOL)includeElements
+                                             budgetMs:(NSInteger)budgetMs
+{
+  // Monotonic, shared by the depth ladder and all frontier expansion calls.
+  NSTimeInterval deadline = budgetMs > 0 ? NSProcessInfo.processInfo.systemUptime + budgetMs / 1000.0 : 0;
+  BOOL (^expired)(void) = ^BOOL { return deadline > 0 && NSProcessInfo.processInfo.systemUptime >= deadline; };
   maxDepth = MAX(1, maxDepth);
   maxNodes = MAX(1, maxNodes);
   NSMutableArray<NSNumber *> *depths = [NSMutableArray arrayWithObject:@(maxDepth)];
@@ -1089,6 +1497,7 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
   NSInteger acceptedDepth = 0;
   NSString *lastError = @"AX snapshot request failed";
   for (NSNumber *depth in depths) {
+    if (expired()) break;
     NSString *error = nil;
     root = [self requestSnapshotForElement:axElement maxDepth:depth.integerValue maxNodes:maxNodes error:&error];
     if (root != nil) {
@@ -1097,9 +1506,14 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
     }
     lastError = error ?: lastError;
     NSLog(@"ipu-runner: ax snapshot rejected at depth %ld: %@", (long)depth.integerValue, lastError);
+    // IPC timeout is not a depth-limit rejection. Another request would
+    // repeat work against the same unresponsive app.
+    if ([lastError containsString:@"kAXErrorIPCTimeout"]) break;
   }
   if (root == nil) {
-    return @{IPURTreeOkKey: @NO, IPURTreeErrorKey: lastError};
+    return @{IPURTreeOkKey: @NO, IPURTreeErrorKey: lastError,
+             IPURTreeBudgetExhaustedKey: @(expired()),
+             IPURTreeTimedOutKey: @((BOOL)[lastError containsString:@"kAXErrorIPCTimeout"])};
   }
   if (rememberKey != nil && acceptedDepth < maxDepth) {
     @synchronized(IPURAcceptedDepths()) {
@@ -1123,7 +1537,7 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
   while (frontiers.count > 0) {
     // A depth-one request can only return its root, so re-rooting cannot
     // establish whether this frontier has children. Keep coverage partial.
-    if (acceptedDepth <= 1 || calls >= extensionCallLimit || walk.nodeCount >= maxNodes) {
+    if (expired() || acceptedDepth <= 1 || calls >= extensionCallLimit || walk.nodeCount >= maxNodes) {
       walk.truncated = YES;
       break;
     }
@@ -1160,6 +1574,7 @@ static NSMutableDictionary<NSString *, NSNumber *> *IPURAcceptedDepths(void)
     IPURTreeDepthKey: @(acceptedDepth),
     IPURTreeTruncatedKey: @(walk.truncated),
     IPURTreeExtensionCallsKey: @(calls),
+    IPURTreeBudgetExhaustedKey: @(expired()),
   };
 }
 
@@ -1270,16 +1685,11 @@ static BOOL IPURSynthesizeRecord(id record, NSError **error)
 
 static unsigned long long IPURMainDisplayID(void)
 {
-  static unsigned long long displayID;
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    id screen = XCUIScreen.mainScreen;
-    SEL selector = NSSelectorFromString(@"displayID");
-    if ([screen respondsToSelector:selector]) {
-      displayID = (unsigned long long)((IPURMsgSendLongLong)objc_msgSend)(screen, selector);
-    }
-  });
-  return displayID;
+  // Folding can change the target display without restarting XCTest.
+  id screen = XCUIScreen.mainScreen;
+  SEL selector = NSSelectorFromString(@"displayID");
+  if (![screen respondsToSelector:selector]) return 0;
+  return (unsigned long long)((IPURMsgSendLongLong)objc_msgSend)(screen, selector);
 }
 
 /// The interface orientation the touch paths being built are turned from (main thread; set per record).
@@ -1367,13 +1777,20 @@ static NSString *IPURSynthesize(id record, id path)
 + (nullable NSString *)synthesizeFocusTapForAXElement:(id)element atPoint:(CGPoint)point pid:(int)pid
                                     allowDispatch:(BOOL (NS_NOESCAPE ^)(void))allowDispatch
 {
+  return [self synthesizePasteFocusTap:element atPoint:point appPID:pid ownerPID:pid allowDispatch:allowDispatch];
+}
+
++ (nullable NSString *)synthesizePasteFocusTap:(id)element atPoint:(CGPoint)point
+    appPID:(int)pid ownerPID:(int)owner
+    allowDispatch:(BOOL (NS_NOESCAPE ^)(void))allowDispatch
+{
   @try {
     if (![self focusRecoveryAvailable]) return @"original focus hit-test or targeting unavailable; nothing was tapped";
     id record = nil;
     NSString *failure = IPURCreateGestureRecord(@"ipu-original-field-focus", pid, &record);
     if (failure != nil) return failure;
     id path = IPURNewTouchPath(point, 0.0);
-    if (path == nil || pid <= 0 || [self pidForAXElement:element] != pid) {
+    if (path == nil || pid <= 0 || owner <= 0 || [self pidForAXElement:element] != owner) {
       return @"original focus target unavailable; nothing was tapped";
     }
     IPURLift(path, 0.05);
@@ -1400,7 +1817,7 @@ static NSString *IPURSynthesize(id record, id path)
     }
     NSError *error = nil;
     id hit = ((IPURMsgSendHitTestSnapshot)objc_msgSend)(client, selector, applicationSnapshot, point, &error);
-    if (error != nil || hit == nil || [self pidForAXElement:hit] != pid || ![hit isEqual:element]) {
+    if (error != nil || hit == nil || [self pidForAXElement:hit] != owner || ![hit isEqual:element]) {
       return @"original focus target occluded or changed; nothing was tapped";
     }
     if (!allowDispatch()) return @"original focus binding or scene changed; nothing was tapped";

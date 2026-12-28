@@ -164,4 +164,9 @@ ok_t "supported legacy spellings become canonical keys without overriding canoni
 grep -q '^    IPHONE_USE_BASE_PATH \\$' "$ROOT/install.sh" || bad "IPHONE_USE_BASE_PATH is not on the default instance's list"
 ok_t "the default instance keeps IPHONE_USE_BASE_PATH"
 
+# Install and update checks must not start unattended runner builds.
+! grep -Eq 'prebuild_after_upgrade|nohup' "$ROOT/install.sh" \
+    || bad "installer can launch a detached runner build"
+ok_t "upgrades leave runner builds under the explicit setup lifecycle"
+
 printf '1..%d\n' "$pass"

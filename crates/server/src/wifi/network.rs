@@ -88,7 +88,7 @@ fn fingerprint(network: &Network, route: &str, summary: &str, table: &str) -> Op
         hash.update(b"\0ssid\0");
         hash.update(ssid.as_bytes());
     }
-    Some(format!("{:x}", hash.finalize()))
+    Some(hex::encode(hash.finalize()))
 }
 
 /// Observe only scoped physical routes; a VPN's default route cannot select a profile.

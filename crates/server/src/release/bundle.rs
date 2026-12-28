@@ -165,7 +165,7 @@ pub fn stage(root: &Path, manifest: &Manifest) -> Result<tempfile::TempDir> {
             hash.update(&buffer[..n]);
             output.write_all(&buffer[..n])?;
         }
-        if count != asset.size || format!("{:x}", hash.finalize()) != asset.sha256 {
+        if count != asset.size || hex::encode(hash.finalize()) != asset.sha256 {
             bail!("release asset digest mismatch");
         }
         output.sync_all()?;

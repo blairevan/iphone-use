@@ -17,6 +17,12 @@ binary = str(Path(sys.argv[1]).resolve())
 seen = []
 seen_lock = threading.Lock()
 servers = []
+progress = []
+refuse_status = False
+ax_failure = None
+blocked = False
+inventory_gate = threading.Barrier(2, timeout=1.5)
+inventory_active = threading.Event()
 
 class Daemon(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -32,7 +38,17 @@ class Daemon(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
         with seen_lock:
             seen.append((self.server.name, self.command, self.path, self.headers.get('Authorization'), body, self.headers.get('X-Phone-Control')))
-        if self.path.startswith('/agent/metrics'):
+        if inventory_active.is_set() and self.path == '/agent/status':
+            # Both status requests must start before either one finishes.
+            try:
+                inventory_gate.wait()
+            except threading.BrokenBarrierError:
+                self.send_error(503, 'inventory probes did not overlap')
+                return
+        code = 200
+        if self.path.startswith('/agent/elements') and ax_failure:
+            code, value = ax_failure
+        elif self.path.startswith('/agent/metrics'):
             owner = parse_qs(urlsplit(self.path).query).get('owner', [''])[0]
             value = {'ok':True, 'open':[{'key':{'kind':'inferred','owner':owner,'incarnation':1},
                 'started_ms':1,'ended_ms':2,'tool_calls':2,'dropped_events':1,
@@ -45,6 +61,16 @@ class Daemon(http.server.BaseHTTPRequestHandler):
             value = {'ok': True, 'value': text, 'source': 'ax_value_attribute',
                 'utf16_length': len(text), 'returned_utf16_length': len(text),
                 'limit_utf16': 8192, 'complete': True, 'truncated': False}
+        elif self.path.startswith('/agent/ocr'):
+            value = {'ok':True, 'source':'vision', 'rows':[{'text':'Fixture', 'x':0.25, 'y':0.4}]}
+        elif self.path.startswith('/agent/screenshot'):
+            data = b'\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10\0\0\0\x20'
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/png')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         elif self.path.startswith('/agent/elements'):
             value = {'ok': True, 'snapshot': self.server.name, 'elements': []}
         elif self.command == 'POST' and self.path.startswith('/agent/input') and json.loads(body).get('name') == 'save_screenshot':
@@ -57,8 +83,12 @@ class Daemon(http.server.BaseHTTPRequestHandler):
                      'target_configured': self.server.name != 'B',
                      'recovery_owner': 'unconfigured' if self.server.name == 'B' else 'daemon',
                      'recovery': {'cause': 'target_unconfigured', 'actor': 'agent'} if self.server.name == 'B' else None}
+        if self.path == '/agent/status' and refuse_status:
+            code, value = 401, {'error': 'unauthorized'}
+        if self.path == '/agent/status' and blocked:
+            value['human_handoff'] = True
         encoded = json.dumps(value).encode()
-        self.send_response(200)
+        self.send_response(code)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(encoded)))
         self.end_headers()
@@ -108,6 +138,8 @@ try:
                     line, buffer = buffer.split(b'\n', 1)
                     if line.strip():
                         message = json.loads(line)
+                        if message.get('method') == 'notifications/progress':
+                            progress.append(message['params'])
                         if message.get('id') == next_id:
                             return message
                 if selector.select(min(0.2, max(0, until - time.monotonic()))):
@@ -118,8 +150,9 @@ try:
         def call(tool_name, **args):
             return rpc('tools/call', {'name': tool_name, 'arguments': args})
         try:
-            assert 'result' in rpc('initialize', {'protocolVersion': '2025-03-26',
+            initial = rpc('initialize', {'protocolVersion': '2025-03-26',
                 'capabilities': {}, 'clientInfo': {'name': 'instance-routing-test', 'version': '1'}})
+            assert "tools['mcp__iphone-use__phone_instances']({})" in initial['result']['instructions']
             process.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
             process.stdin.flush()
             tools = rpc('tools/list')['result']['tools']
@@ -127,20 +160,66 @@ try:
             assert sorted(t['name'] for t in tools) == expected
             assert all('instance' in t['inputSchema'].get('properties', {})
                        for t in tools if t['name'] != 'phone_instances')
+            inventory_active.set()
             inventory = call('phone_instances')['result']['structuredContent']
+            inventory_active.clear()
+            assert not inventory_gate.broken, 'inventory serialized independent daemons'
             assert inventory['scope'] == 'installed_daemon_instances'
             assert inventory['paired_device_discovery_command'] == 'xcrun devicectl list devices'
             catalog = inventory['instances']
-            assert {r['instance'] for r in catalog} == {'default', 'i13'}
+            assert [r['instance'] for r in catalog] == ['default', 'i13']
             assert all(r['available'] for r in catalog)
             unconfigured = next(r for r in catalog if r['instance'] == 'i13')
             assert unconfigured['target_configured'] is False
             assert unconfigured['recovery_owner'] == 'unconfigured'
             assert unconfigured['recovery']['cause'] == 'target_unconfigured'
             assert not any(r[1] == 'POST' for r in seen), 'inventory must stay read-only'
+            ax_failure = (504, {'error':'runner_source_timeout'})
+            start = len(seen)
+            reply = call('phone_elements', ocr='auto')['result']['structuredContent']
+            assert reply['source'] == 'vision' and reply['ax_error'] == 'runner_source_timeout'
+            assert not reply['complete'] and not reply['elements'] and 'snapshot' not in reply
+            assert sum(r[2] == '/agent/ocr' for r in seen[start:]) == 1
+            start = len(seen)
+            for params in ({}, {'ocr':'auto','query':'filtered'}):
+                assert call('phone_elements', **params)['result']['isError']
+            blocked = True
+            assert call('phone_elements', ocr='auto')['result']['isError']
+            blocked = False
+            ax_failure = (409, {'error':'foreground_unproven','foreground_check':'system_auth_prompt',
+                                'blocked_by':'system_auth_prompt'})
+            assert call('phone_elements', ocr='auto')['result']['isError']
+            assert not any(r[2] == '/agent/ocr' or r[1] == 'POST' for r in seen[start:])
+            ax_failure = None
+            result = rpc('tools/call', {'name':'phone_reconnect', 'arguments':{'wait_secs':3},
+                         '_meta':{'progressToken':'probe'}})['result']
+            wait = json.loads(result['content'][0]['text'])['wait']
+            assert wait['observed_phases'][-1]['phase'] == 'ready' and wait['elapsed_ms'] >= 0
+            assert len(progress) >= 2 and all(p['progressToken'] == 'probe' for p in progress), progress
+            start = len(seen)
+            watch = call('phone_status', fields=['drivable'], wait_secs=2)['result']
+            data = json.loads(watch['content'][0]['text'])
+            assert data['drivable'] and data['wait']['outcome'] == 'drivable'
+            assert list(sorted(data)) == ['drivable', 'wait']
+            assert [r[1] for r in seen[start:]] == ['GET']
+            refuse_status = True
+            start = len(seen)
+            watch = call('phone_status', fields=['drivable'], wait_secs=4)['result']
+            data = json.loads(watch['content'][0]['text'])
+            assert data['wait']['outcome'] == 'refused' and not data['drivable']
+            assert len(seen) == start + 1, 'do not poll an authorization refusal'
+            refuse_status = False
             # No explicit instance keeps startup configuration and ambient credentials.
             assert 'result' in call('phone_status')
             assert seen[-1][0] == 'A' and seen[-1][3] == 'Bearer ambient-token'
+            projected = call("phone_status", instance="default", fields=["drivable"])["result"]
+            assert json.loads(projected["content"][0]["text"]) == {"drivable":True}, projected
+            shot = call("phone_screenshot", instance="default", inline=False)["result"]
+            assert len(shot["content"]) == 1 and shot["content"][0]["type"] == "text", shot
+            metadata = json.loads(shot["content"][0]["text"])
+            assert metadata["width"] == 16 and metadata["height"] == 32 and Path(metadata["path"]).is_file()
+            words = call("phone_ocr", instance="default")["result"]
+            assert json.loads(words["content"][0]["text"])["rows"][0]["text"] == "Fixture"
             for instance, marker, token in [('i13', 'B', 'token-B'), ('default', 'A', 'token-A')]:
                 result = call('phone_status', instance=instance)['result']
                 assert result['_meta']['iphone-use/instance'] == instance

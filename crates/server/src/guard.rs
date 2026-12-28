@@ -116,6 +116,9 @@ pub enum Refusal {
     /// An app install whose bundle id could not be read while the owner
     /// blocks some apps: it cannot be ruled out.
     InstallUnverified,
+    /// The batch named the app its gestures belong to (`expect_app`) and a
+    /// different app is in front: the gesture is not sent.
+    WrongApp { expected: String, actual: Option<String> },
 }
 
 impl Refusal {
@@ -126,6 +129,7 @@ impl Refusal {
             Refusal::Budget { .. } => "action_budget_exhausted",
             Refusal::UrlScheme(_) => "url_scheme_not_allowed",
             Refusal::InstallUnverified => "install_unverified",
+            Refusal::WrongApp { .. } => "app_changed",
         }
     }
 
@@ -147,6 +151,10 @@ impl Refusal {
                 "{scheme}: links are not opened unless the phone owner allows the scheme (IPHONE_USE_ALLOW_URL_SCHEMES, e.g. IPHONE_USE_ALLOW_URL_SCHEMES={scheme}). http and https links always open. Do not reach it another way; tell the user."
             ),
             Refusal::InstallUnverified => "the app's bundle id could not be read from the .app/.ipa, and the phone owner blocks some apps (IPHONE_USE_BLOCKED_APPS), so it is not installed. Tell the user.".to_string(),
+            Refusal::WrongApp { expected, actual } => format!(
+                "the gestures belong to {expected} but {} is in front, so this step and every later one were not sent. `completed`/`applied_actions` say how far the batch got. Read the screen, bring {expected} back and re-check the state before resuming from failed_step; do not replay earlier steps blindly.",
+                actual.as_deref().unwrap_or("another app")
+            ),
         }
     }
 
@@ -167,6 +175,10 @@ impl Refusal {
             }
             Refusal::UrlScheme(scheme) => {
                 body["scheme"] = Value::String(scheme.clone());
+            }
+            Refusal::WrongApp { expected, actual } => {
+                body["expected_app"] = Value::String(expected.clone());
+                body["app"] = actual.clone().map(Value::String).unwrap_or(Value::Null);
             }
             Refusal::ForegroundUnknown | Refusal::InstallUnverified => {}
         }
@@ -339,7 +351,7 @@ fn launch_target(action: &Value) -> Option<String> {
 fn leaves_app(action: &Value) -> bool {
     match action.get("type").and_then(Value::as_str) {
         Some("home" | "launch_app" | "open_url") => true,
-        Some("shortcut") => action.get("name").and_then(Value::as_str) == Some("home"),
+        Some("shortcut") => matches!(action.get("name").and_then(Value::as_str), Some("home" | "lock")),
         _ => false,
     }
 }
@@ -415,6 +427,7 @@ pub fn describe(policy: &Policy) -> Value {
             .map(|b| serde_json::json!({"bundle": b.bundle, "name": b.name}))
             .collect::<Vec<_>>(),
         "max_actions_per_run": policy.max_actions,
+        "checkout_coordinate_tap_guard": crate::checkout_guard::enabled(),
         "open_url_schemes": if policy.allow_any_url_scheme {
             serde_json::json!("*")
         } else {
@@ -484,6 +497,7 @@ mod tests {
         assert!(p.needs_foreground(&json!({"type":"shortcut","name":"spotlight"})));
         assert!(!p.needs_foreground(&json!({"type":"home"})));
         assert!(!p.needs_foreground(&json!({"type":"shortcut","name":"home"})));
+        assert!(!p.needs_foreground(&json!({"type":"shortcut","name":"lock"})));
         assert!(!p.needs_foreground(&json!({"type":"launch_app","bundle":"com.apple.Preferences"})));
         let refused =
             p.check_foreground(&["com.apple.springboard".into(), "com.example.bank".into()]);
